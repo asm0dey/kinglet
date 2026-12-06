@@ -86,7 +86,7 @@ cd kinglet
   the sidebar. Setting up a server is covered in
   [Installing Rex on Linux](https://www.superlogical.com/rex/docs/linux/installation).
 - **Command palette**: Ctrl+Shift+P runs any action, yours from `init.lua` included.
-- **Shortcuts**: F1 lists them all. Right-click a pane for split, new tab, copy and paste.
+- **Shortcuts**: F1 lists them all; click one and press new keys to change it. Right-click a pane for split, new tab, copy and paste.
 - **Settings** (Ctrl+,): theme, terminal font and size, startup command.
 
 ### Common shortcuts

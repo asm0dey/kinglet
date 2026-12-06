@@ -190,6 +190,9 @@ pub struct Settings {
     /// Terminal font family; empty is the system's monospace font.
     #[serde(default)]
     pub font_family: String,
+    /// Changed shortcuts: action → keys ("ctrl+shift+d"), empty for none.
+    #[serde(default)]
+    pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -209,6 +212,7 @@ impl Default for Settings {
             inactive_opacity: INACTIVE_OPACITY,
             hosts: Vec::new(),
             font_family: String::new(),
+            shortcuts: Default::default(),
         }
     }
 }
@@ -342,7 +346,7 @@ fn parse_chord(s: &str) -> Chord {
                     "f3" => Key::F3,
                     "plus" => Key::Plus,
                     d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => Key::from_name(d).unwrap_or(Key::Escape),
-                    other => Key::from_name(&other.to_uppercase()).unwrap_or(Key::Escape),
+                    other => Key::ALL.iter().copied().find(|k| k.name().eq_ignore_ascii_case(other)).unwrap_or(Key::Escape),
                 }
             }
         }
@@ -539,8 +543,70 @@ const ACTIONS: &[(&str, &str, &str)] = &[
     ("client.appearance.switch_mode", "Switch Appearance Mode", "View"),
 ];
 
-fn shortcut_of(action: &str) -> Option<&'static str> {
-    KEYMAP.iter().find(|(_, a)| *a == action).map(|(k, _)| *k)
+/// The keys shown for an action: the changed ones, else its first default.
+fn shortcut_of(changed: &std::collections::BTreeMap<String, String>, action: &str) -> Option<String> {
+    match changed.get(action) {
+        Some(k) => (!k.is_empty()).then(|| k.clone()),
+        None => KEYMAP.iter().find(|(_, a)| *a == action).map(|(k, _)| k.to_string()),
+    }
+}
+
+/// Every action that can have a shortcut, palette order first, each once.
+fn bindable() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = ACTIONS.iter().map(|a| a.0).collect();
+    for (_, a) in KEYMAP {
+        if !out.contains(a) {
+            out.push(a);
+        }
+    }
+    out
+}
+
+fn action_title(action: &str) -> String {
+    if let Some(n) = action.strip_prefix("client.tab.goto:") {
+        return format!("Go to Tab {n}");
+    }
+    ACTIONS.iter().find(|a| a.0 == action).map(|a| a.1.to_string()).unwrap_or_else(|| action.to_string())
+}
+
+fn action_group(action: &str) -> &'static str {
+    ACTIONS.iter().find(|a| a.0 == action).map(|a| a.2).unwrap_or("Tabs")
+}
+
+/// The defaults, with changed actions replaced by their new keys (an action may have
+/// several default chords, e.g. Ctrl+= and Ctrl+Plus).
+fn build_keymap(changed: &std::collections::BTreeMap<String, String>) -> Vec<(Chord, &'static str)> {
+    let mut out = Vec::new();
+    for a in bindable() {
+        match changed.get(a) {
+            Some(k) if k.is_empty() => {}
+            Some(k) => out.push((parse_chord(k), a)),
+            None => out.extend(KEYMAP.iter().filter(|(_, x)| *x == a).map(|(k, _)| (parse_chord(k), a))),
+        }
+    }
+    out
+}
+
+/// The inverse of parse_chord.
+fn chord_name(c: Chord) -> String {
+    let key = match c.key {
+        Key::ArrowLeft => "left".to_string(),
+        Key::ArrowRight => "right".to_string(),
+        Key::ArrowUp => "up".to_string(),
+        Key::ArrowDown => "down".to_string(),
+        Key::OpenBracket => "[".to_string(),
+        Key::CloseBracket => "]".to_string(),
+        Key::PageUp => "pageup".to_string(),
+        Key::PageDown => "pagedown".to_string(),
+        k => k.name().to_lowercase(),
+    };
+    let mut out = String::new();
+    for (on, m) in [(c.ctrl, "ctrl+"), (c.alt, "alt+"), (c.shift, "shift+")] {
+        if on {
+            out.push_str(m);
+        }
+    }
+    out + &key
 }
 
 fn fuzzy(hay: &str, needle: &str) -> bool {
@@ -643,6 +709,8 @@ pub struct RexApp {
     settings_open: bool,
     shortcuts_open: bool,
     shortcut_filter: String,
+    /// The action whose new shortcut the next key press sets.
+    recording: Option<&'static str>,
     families: Option<Vec<String>>,
     persist: bool,
     last_save: f64,
@@ -691,6 +759,7 @@ impl RexApp {
             settings_open: false,
             shortcuts_open: false,
             shortcut_filter: String::new(),
+            recording: None,
             families: None,
             persist: screenshot.is_none(),
             last_save: 0.0,
@@ -742,6 +811,7 @@ impl RexApp {
                 }
             }
         }
+        app.keymap = build_keymap(&app.settings.shortcuts);
         install_fonts(ctx, &app.settings.font_family);
         term::install_png_decoder();
         app
@@ -2229,6 +2299,24 @@ impl RexApp {
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
+        // Changing a shortcut: the next keys pressed become it (Esc cancels, Backspace removes it).
+        if let Some(action) = self.recording {
+            for ev in &events {
+                if let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = ev {
+                    let k = physical_key.unwrap_or(*key);
+                    match k {
+                        Key::Escape => {}
+                        Key::Backspace | Key::Delete if !modifiers.any() => self.set_shortcut(action, String::new()),
+                        _ => self.set_shortcut(action, chord_name(Chord { ctrl: modifiers.ctrl, shift: modifiers.shift, alt: modifiers.alt, key: k })),
+                    }
+                    self.recording = None;
+                    // Nothing else acts on it (the focused button would take Enter or Space).
+                    ctx.input_mut(|i| i.consume_key(*modifiers, *key));
+                    break;
+                }
+            }
+            return;
+        }
         // Only a text field counts; a focused button or pane must not swallow the keys.
         let typing_in_field = ctx.text_edit_focused();
         let overlay_open = !matches!(self.overlay, Overlay::None);
@@ -2378,7 +2466,7 @@ impl RexApp {
         }
         ui.add_space(4.0);
         // The visible way in to remote hosts (also Ctrl+Alt+N and the palette).
-        let label = format!("Connect over SSH…   {}", chord_label(shortcut_of("session.new.on_host").unwrap_or("")));
+        let label = format!("Connect over SSH…   {}", chord_label(&shortcut_of(&self.settings.shortcuts, "session.new.on_host").unwrap_or_default()));
         if ui
             .add_sized([ui.available_width(), 26.0], egui::Button::new(egui::RichText::new(label).size(12.5)).fill(mix(th.chrome(), th.fg, 0.06)).corner_radius(6.0))
             .on_hover_text("Open a session on another computer with your ssh keys and config")
@@ -2661,7 +2749,7 @@ impl RexApp {
                 if ui.add(egui::Button::new(egui::RichText::new("Activity").size(12.0)).selected(self.settings.activity).frame(false)).clicked() {
                     act = Some("client.sidebar.activity.toggle".into());
                 }
-                let label = format!("Search actions   {}", chord_label(shortcut_of("client.palette.toggle").unwrap_or("")));
+                let label = format!("Search actions   {}", chord_label(&shortcut_of(&self.settings.shortcuts, "client.palette.toggle").unwrap_or_default()));
                 if ui.add(egui::Button::new(egui::RichText::new(label).size(12.0).color(th.muted())).fill(mix(th.chrome(), th.fg, 0.05)).corner_radius(6.0)).clicked() {
                     act = Some("client.palette.toggle".into());
                 }
@@ -2895,7 +2983,7 @@ impl RexApp {
                         ui.separator();
                         continue;
                     }
-                    let k = shortcut_of(a).map(chord_label).unwrap_or_default();
+                    let k = shortcut_of(&self.settings.shortcuts, a).map(|k| chord_label(&k)).unwrap_or_default();
                     if ui.add(egui::Button::new(t).shortcut_text(k)).clicked() {
                         menu = Some((id, a));
                         ui.close();
@@ -3103,7 +3191,7 @@ impl RexApp {
                                     resp.scroll_to_me(None);
                                 }
                                 ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, t, FontId::proportional(13.5), th.fg);
-                                let right = shortcut_of(n).map(chord_label).unwrap_or_else(|| g.to_string());
+                                let right = shortcut_of(&self.settings.shortcuts, n).map(|k| chord_label(&k)).unwrap_or_else(|| g.to_string());
                                 ui.painter().text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, right, FontId::proportional(12.0), th.muted());
                                 if resp.clicked() {
                                     clicked = Some(i);
@@ -3400,6 +3488,27 @@ impl RexApp {
         }
     }
 
+    /// Gives an action new keys ("" for none); other actions that had them lose them.
+    fn set_shortcut(&mut self, action: &'static str, keys: String) {
+        if !keys.is_empty() {
+            let chord = parse_chord(&keys);
+            let others: Vec<&'static str> = self.keymap.iter().filter(|(c, a)| *c == chord && *a != action).map(|(_, a)| *a).collect();
+            for o in others {
+                self.settings.shortcuts.insert(o.into(), String::new());
+                let ctx = self.ctx.clone();
+                self.notice(&ctx, format!("{} no longer has {}", action_title(o), chord_label(&keys)));
+            }
+        }
+        let default = KEYMAP.iter().find(|(_, a)| *a == action).map(|(k, _)| *k);
+        if default == Some(keys.as_str()) {
+            self.settings.shortcuts.remove(action);
+        } else {
+            self.settings.shortcuts.insert(action.into(), keys);
+        }
+        self.keymap = build_keymap(&self.settings.shortcuts);
+        self.save();
+    }
+
     /// Every action with its shortcut, grouped as in the palette.
     fn shortcuts_window(&mut self, ctx: &egui::Context) {
         let mut open = self.shortcuts_open;
@@ -3408,31 +3517,54 @@ impl RexApp {
             ui.add(egui::TextEdit::singleline(&mut self.shortcut_filter).hint_text("Filter").desired_width(f32::INFINITY));
             ui.add_space(4.0);
             egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.label(egui::RichText::new("Click a shortcut, then press the new keys. Backspace removes it, Esc cancels.").weak());
                 let mut group = "";
-                for (name, title, g) in ACTIONS {
-                    let Some(k) = shortcut_of(name) else { continue };
-                    if !self.shortcut_filter.is_empty() && !fuzzy(&format!("{g} {title} {}", chord_label(k)), &self.shortcut_filter) {
+                let mut record = None;
+                let mut reset = None;
+                for name in bindable() {
+                    let (title, g) = (action_title(name), action_group(name));
+                    let k = shortcut_of(&self.settings.shortcuts, name);
+                    let label = k.as_deref().map(chord_label).unwrap_or_default();
+                    if !self.shortcut_filter.is_empty() && !fuzzy(&format!("{g} {title} {label}"), &self.shortcut_filter) {
                         continue;
                     }
-                    if group != *g {
+                    if group != g {
                         group = g;
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(*g).strong());
+                        ui.label(egui::RichText::new(g).strong());
                     }
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Label::new(*title).sense(Sense::click())).on_hover_text("Run").clicked() {
+                        if ui.add(egui::Label::new(&title).sense(Sense::click())).on_hover_text("Run").clicked() {
                             run = Some(name.to_string());
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(egui::RichText::new(chord_label(k)).monospace());
+                            if self.settings.shortcuts.contains_key(name) && ui.small_button("↺").on_hover_text("Back to the default").clicked() {
+                                reset = Some(name);
+                            }
+                            let text = if self.recording == Some(name) { "Press keys…".to_string() } else if label.is_empty() { "Add".to_string() } else { label.clone() };
+                            let b = egui::Button::new(egui::RichText::new(text).monospace()).selected(self.recording == Some(name));
+                            if ui.add(b).on_hover_text("Change").clicked() {
+                                record = Some(name);
+                            }
                         });
                     });
                 }
+                if let Some(n) = record {
+                    self.recording = Some(n);
+                }
+                if let Some(n) = reset {
+                    self.settings.shortcuts.remove(n);
+                    self.keymap = build_keymap(&self.settings.shortcuts);
+                    self.save();
+                }
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Every action, with or without a shortcut, is in the command palette (Ctrl+Shift+P).").weak());
+                ui.label(egui::RichText::new("Every action is also in the command palette (Ctrl+Shift+P). Key bindings in a Rex server's init.lua work too, and come first.").weak());
             });
         });
         self.shortcuts_open = open;
+        if !open {
+            self.recording = None;
+        }
         if let Some(a) = run {
             self.run(ctx, &a);
         }
@@ -3854,4 +3986,24 @@ mod live_stream_tests {
         std::thread::sleep(std::time::Duration::from_millis(500));
         ctl.close();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn changed_shortcuts_replace_the_defaults() {
+    // Every key a shortcut can use survives being saved and read back.
+    for &key in Key::ALL {
+        let c = Chord { ctrl: true, shift: true, alt: false, key };
+        assert!(parse_chord(&chord_name(c)) == c, "{key:?} -> {}", chord_name(c));
+    }
+    let mut changed = std::collections::BTreeMap::new();
+    let split = parse_chord("ctrl+shift+d");
+    assert!(build_keymap(&changed).iter().any(|(c, a)| *c == split && *a == "pane.split.right"));
+    changed.insert("pane.split.right".to_string(), "ctrl+alt+r".to_string());
+    changed.insert("client.palette.toggle".to_string(), String::new());
+    let km = build_keymap(&changed);
+    assert!(km.iter().any(|(c, a)| *c == parse_chord("ctrl+alt+r") && *a == "pane.split.right"));
+    assert!(!km.iter().any(|(c, a)| *c == split && *a == "pane.split.right"), "the old keys are gone");
+    assert!(!km.iter().any(|(_, a)| *a == "client.palette.toggle"), "a removed shortcut is gone");
+    assert_eq!(shortcut_of(&changed, "pane.split.right").as_deref(), Some("ctrl+alt+r"));
 }
