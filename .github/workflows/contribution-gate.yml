@@ -41,7 +41,7 @@ jobs:
       # Checks out the base repository (the default ref for
       # pull_request_target), so the detection script is the trusted,
       # reviewed version — not whatever the PR proposes.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Evaluate contribution declaration
         id: gate
