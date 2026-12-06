@@ -124,7 +124,7 @@ protocol details) and where each one came from; `cargo test` checks the program 
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE).
+BSD Zero Clause (0BSD), see [LICENSE](LICENSE).
 
 libghostty-vt is © Mitchell Hashimoto and the Ghostty contributors (MIT). The colour themes in
 `assets/themes.json` come from Rex for Mac.
