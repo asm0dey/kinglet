@@ -240,6 +240,8 @@ struct SavedState {
     next_id: u64,
     blocks: Vec<BlockSave>,
     settings: Settings,
+    #[serde(default)]
+    current_rex: Option<String>,
 }
 
 struct Pending {
@@ -924,6 +926,12 @@ impl RexApp {
             self.connecting.remove(&name);
             match r {
                 Ok((ctl, rx)) => {
+                    // Remember the host, so its sessions come back when the app opens again.
+                    if let rex::Target::Ssh(addr) = &target {
+                        if !self.settings.hosts.iter().any(|h| h.name == name || &h.address == addr) {
+                            self.settings.hosts.push(Host { name: name.clone(), address: addr.clone() });
+                        }
+                    }
                     let mut sv = RexServer::new(name.clone(), target, ctl, rx);
                     sv.sync();
                     if create {
@@ -2041,10 +2049,9 @@ impl RexApp {
         // Sessions of Rex servers live on their servers.
         let own: Vec<Session> = self.sessions.iter().filter(|s| s.rex.is_none()).cloned().collect();
         let current = self.sessions.get(self.current).and_then(|c| own.iter().position(|s| s.id == c.id)).unwrap_or(0);
-        if own.is_empty() {
-            return;
-        }
-        let st = SavedState { version: 1, sessions: own, current, next_id: self.next_id, blocks, settings: self.settings.clone() };
+        // The session shown when the app closed, if it lives on a Rex server, to show it again.
+        let current_rex = self.session().and_then(|s| s.rex.as_ref()).map(|r| r.session_id.clone());
+        let st = SavedState { version: 1, sessions: own, current, next_id: self.next_id, blocks, settings: self.settings.clone(), current_rex };
         if let Ok(json) = serde_json::to_vec_pretty(&st) {
             let _ = write_private(&dir.join("state.json"), &json);
         }
@@ -2061,14 +2068,16 @@ impl RexApp {
         let dir = state_dir();
         let Ok(bytes) = std::fs::read(dir.join("state.json")) else { return false };
         let Ok(st) = serde_json::from_slice::<SavedState>(&bytes) else { return false };
-        if st.sessions.is_empty() {
-            return false;
-        }
+        // Settings and saved hosts apply even when every session was on a Rex server.
         self.settings = st.settings;
         // Same clamps the original applies when it reads its settings (0x100a525fe, 0x100a4ee18).
         self.settings.font_size = if self.settings.font_size.is_finite() { self.settings.font_size.clamp(FONT_MIN, FONT_MAX) } else { DEFAULT_FONT };
         self.settings.inactive_opacity = if self.settings.inactive_opacity.is_finite() { self.settings.inactive_opacity.clamp(0.1, 1.0) } else { INACTIVE_OPACITY };
-        self.next_id = st.next_id;
+        self.next_id = self.next_id.max(st.next_id);
+        self.select_rex = st.current_rex;
+        if st.sessions.is_empty() {
+            return false;
+        }
         let blocks: HashMap<BlockId, BlockSave> = st.blocks.into_iter().map(|b| (b.id, b)).collect();
         for s in &st.sessions {
             for w in &s.windows {
