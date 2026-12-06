@@ -1,0 +1,249 @@
+{
+ "version": 1,
+ "values": [
+  {
+   "name": "terminal core",
+   "group": "engine",
+   "value": "libghostty-vt 1.0.1",
+   "source": "Rex.app Resources/swift-ghostty_GhosttyRender.bundle; docs What's Rex"
+  },
+  {
+   "name": "scrollback limit",
+   "group": "engine",
+   "value": 10000000,
+   "unit": "bytes",
+   "source": "Ghostty default scrollback-limit (ghostty-vt Options::default)"
+  },
+  {
+   "name": "status sequence limit",
+   "group": "program status",
+   "value": 4096,
+   "unit": "bytes",
+   "source": "docs build/program-status Limits"
+  },
+  {
+   "name": "status msg limit encoded",
+   "group": "program status",
+   "value": 2732,
+   "unit": "bytes",
+   "source": "docs build/program-status Limits"
+  },
+  {
+   "name": "status msg limit decoded",
+   "group": "program status",
+   "value": 2048,
+   "unit": "bytes",
+   "source": "docs build/program-status Limits"
+  },
+  {
+   "name": "status title limit encoded",
+   "group": "program status",
+   "value": 256,
+   "unit": "bytes",
+   "source": "docs build/program-status Limits"
+  },
+  {
+   "name": "status title limit decoded",
+   "group": "program status",
+   "value": 192,
+   "unit": "bytes",
+   "source": "docs build/program-status Limits"
+  },
+  {
+   "name": "status app limit",
+   "group": "program status",
+   "value": 32,
+   "unit": "bytes",
+   "source": "docs build/program-status Keys"
+  },
+  {
+   "name": "status id limit",
+   "group": "program status",
+   "value": 128,
+   "unit": "bytes",
+   "source": "function 0x101c7ee3a (0x80 < len fails); docs"
+  },
+  {
+   "name": "status records per terminal",
+   "group": "program status",
+   "value": 256,
+   "source": "docs build/program-status Limits"
+  },
+  {
+   "name": "working/blocked dropped at prompt",
+   "group": "program status",
+   "value": true,
+   "source": "docs build/program-status States (OSC 133 A)"
+  },
+  {
+   "name": "resume time window",
+   "group": "program resume",
+   "value": 60,
+   "unit": "s",
+   "source": "docs build/program-resume time key"
+  },
+  {
+   "name": "resume max report length",
+   "group": "program resume",
+   "value": 8192,
+   "unit": "bytes",
+   "source": "spec minimum 2048; chosen",
+   "estimated": true
+  },
+  {
+   "name": "resume max argv",
+   "group": "program resume",
+   "value": 256,
+   "source": "spec minimum 64; chosen",
+   "estimated": true
+  },
+  {
+   "name": "resume owner check interval",
+   "group": "program resume",
+   "value": 2,
+   "unit": "s",
+   "estimated": true
+  },
+  {
+   "name": "state save interval",
+   "group": "session restore",
+   "value": 30,
+   "unit": "s",
+   "estimated": true
+  },
+  {
+   "name": "default dark theme",
+   "group": "view",
+   "value": "merino-dark",
+   "estimated": true
+  },
+  {
+   "name": "theme count",
+   "group": "view",
+   "value": 41,
+   "source": "SuperUI_SuperDesignTokens.bundle/themes.json"
+  },
+  {
+   "name": "command palette",
+   "group": "controls",
+   "value": "ctrl+shift+p",
+   "source": "Mac Actions: shift+cmd+p, moved to Linux",
+   "estimated": true
+  },
+  {
+   "name": "change session",
+   "group": "controls",
+   "value": "ctrl+shift+k",
+   "source": "Mac Actions: cmd+k",
+   "estimated": true
+  },
+  {
+   "name": "new tab",
+   "group": "controls",
+   "value": "ctrl+shift+t",
+   "source": "Mac Actions: cmd+t",
+   "estimated": true
+  },
+  {
+   "name": "split right",
+   "group": "controls",
+   "value": "ctrl+shift+d",
+   "source": "Mac Actions: cmd+d",
+   "estimated": true
+  },
+  {
+   "name": "split down",
+   "group": "controls",
+   "value": "ctrl+shift+e",
+   "source": "Mac Actions: shift+cmd+d",
+   "estimated": true
+  },
+  {
+   "name": "zoom pane",
+   "group": "controls",
+   "value": "ctrl+shift+enter",
+   "source": "Mac Actions: shift+cmd+enter",
+   "estimated": true
+  },
+  {
+   "name": "default font size",
+   "group": "view",
+   "value": 12,
+   "unit": "pt",
+   "source": "function 0x100a525fe, constant 0x101ded560"
+  },
+  {
+   "name": "font size min",
+   "group": "view",
+   "value": 8,
+   "unit": "pt",
+   "source": "function 0x100a4598e, constant 0x101ded4b0"
+  },
+  {
+   "name": "font size max",
+   "group": "view",
+   "value": 64,
+   "unit": "pt",
+   "source": "function 0x100a4598e, constant 0x101ded5c0"
+  },
+  {
+   "name": "settings font size step",
+   "group": "view",
+   "value": 0.5,
+   "unit": "pt",
+   "source": "functions 0x100606bd2 / 0x100606cbd, constants 0x101ded570 / 0x101ded728"
+  },
+  {
+   "name": "keyboard font size step",
+   "group": "view",
+   "value": 1,
+   "unit": "pt",
+   "estimated": true
+  },
+  {
+   "name": "sidebar width",
+   "group": "view",
+   "value": 240,
+   "unit": "px",
+   "source": "function 0x100a525fe, constant 0x101deda98"
+  },
+  {
+   "name": "inactive pane content opacity",
+   "group": "view",
+   "value": 0.7,
+   "source": "function 0x100a4efd3, constant 0x101ded5f0"
+  },
+  {
+   "name": "inactive pane opacity min",
+   "group": "view",
+   "value": 0.1,
+   "source": "function 0x100a4ee18, constant 0x101ded548"
+  },
+  {
+   "name": "inactive pane opacity max",
+   "group": "view",
+   "value": 1.0,
+   "source": "function 0x100a4ee18, constant 0x101ded4a8"
+  },
+  {
+   "name": "status body max (exclusive)",
+   "group": "program status",
+   "value": 4088,
+   "unit": "bytes",
+   "source": "function 0x101c7ee3a (len < 0xff8)"
+  },
+  {
+   "name": "status id max segments",
+   "group": "program status",
+   "value": 8,
+   "source": "function 0x101c7ee3a"
+  },
+  {
+   "name": "status id max segment length",
+   "group": "program status",
+   "value": 32,
+   "unit": "bytes",
+   "source": "function 0x101c7ee3a"
+  }
+ ]
+}

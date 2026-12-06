@@ -1,0 +1,3104 @@
+//! The Rex window: sessions sidebar, tabs, split panes, activity, command palette, shortcuts.
+
+use crate::layout::{self, BlockId, Dir, Node};
+use crate::resume::ResumeRecord;
+use crate::ssh::{self, Host};
+use crate::rex;
+use crate::status::{Kind, Record, State};
+use crate::term::{self, Spawn, Term};
+use crate::theme::{self, Theme, mix};
+use egui::{Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
+use ghostty_vt::terminal::ScrollViewport;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const VERSION: &str = "Rex for Linux 0.1.0";
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Window {
+    pub id: u64,
+    pub label: Option<String>,
+    pub root: Node,
+    pub focused: BlockId,
+    #[serde(default)]
+    pub zoomed: bool,
+    #[serde(default)]
+    pub unread: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Session {
+    pub id: u64,
+    pub name: String,
+    pub windows: Vec<Window>,
+    pub active: usize,
+    #[serde(default)]
+    pub collapsed: bool,
+    /// Where the session runs: None is this computer, otherwise an SSH host.
+    #[serde(default)]
+    pub host: Option<Host>,
+    /// A session that lives on a Rex server; this app only shows it.
+    #[serde(skip)]
+    pub rex: Option<RexLink>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RexLink {
+    pub server: String,
+    pub session_id: String,
+    pub revision: u64,
+    /// The active window and focus last told to (or heard from) the server.
+    pub sent: (Option<u64>, Option<BlockId>),
+}
+
+enum Req {
+    List,
+    Attach,
+    View(String),
+    Ticket(String, String),
+    Create,
+    Other(&'static str),
+}
+
+/// A connected Rex server and the requests waiting for its answers.
+struct RexServer {
+    name: String,
+    target: rex::Target,
+    ctl: Arc<rex::Control>,
+    rx: std::sync::mpsc::Receiver<rex::Incoming>,
+    reqs: HashMap<u64, Req>,
+}
+
+type ConnResult = (String, String, String, std::io::Result<rex::DataConn>);
+type CtlResult = (String, rex::Target, bool, std::io::Result<(Arc<rex::Control>, std::sync::mpsc::Receiver<rex::Incoming>)>);
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+pub enum Appearance {
+    Dark,
+    Light,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Settings {
+    pub appearance: Appearance,
+    pub theme_dark: String,
+    pub theme_light: String,
+    pub font_size: f32,
+    pub sidebar: bool,
+    pub activity: bool,
+    pub activity_by_priority: bool,
+    pub idle_in_activity: bool,
+    pub tabs_on_top: bool,
+    pub startup_command: String,
+    pub copy_on_select: bool,
+    pub inactive_opacity: f32,
+    #[serde(default)]
+    pub hosts: Vec<Host>,
+    /// Terminal font family; empty is the system's monospace font.
+    #[serde(default)]
+    pub font_family: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            appearance: Appearance::Dark,
+            theme_dark: "merino-dark".into(),
+            theme_light: "merino-light".into(),
+            font_size: DEFAULT_FONT,
+            sidebar: true,
+            activity: false,
+            activity_by_priority: false,
+            idle_in_activity: false,
+            tabs_on_top: true,
+            startup_command: String::new(),
+            copy_on_select: false,
+            inactive_opacity: INACTIVE_OPACITY,
+            hosts: Vec::new(),
+            font_family: String::new(),
+        }
+    }
+}
+
+// Values read from the original's WorkspaceSettings (see MECHANICS.md for addresses).
+const DEFAULT_FONT: f32 = 12.0; // 0x101ded560, used by 0x100a525fe when unset
+const FONT_MIN: f32 = 8.0; // 0x101ded4b0, clamp in setter 0x100a4598e
+const FONT_MAX: f32 = 64.0; // 0x101ded5c0
+const SIDEBAR_W: f32 = 240.0; // 0x101deda98, default in 0x100a525fe
+const INACTIVE_OPACITY: f32 = 0.7; // 0x101ded5f0, default from 0x100a4efd3
+const HEADER_H: f32 = 22.0;
+const PAD: f32 = 6.0;
+const GAP: f32 = 4.0;
+
+#[derive(Serialize, Deserialize)]
+struct BlockSave {
+    id: BlockId,
+    cwd: String,
+    label: Option<String>,
+    resume: Option<ResumeRecord>,
+    snapshot: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedState {
+    version: u32,
+    sessions: Vec<Session>,
+    current: usize,
+    next_id: u64,
+    blocks: Vec<BlockSave>,
+    settings: Settings,
+}
+
+struct Pending {
+    cwd: String,
+    label: Option<String>,
+    snapshot: Option<Vec<u8>>,
+    resume: Option<ResumeRecord>,
+    typed: Option<String>,
+}
+
+enum Input {
+    RenameSession(u64),
+    RenameTab(u64),
+    RenamePane(BlockId),
+    GoToDirectory,
+    InsertPath,
+    AddHost,
+}
+
+enum Overlay {
+    None,
+    Palette { query: String, sel: usize },
+    Sessions { query: String, sel: usize },
+    Themes { query: String, sel: usize, before: String },
+    Hosts { query: String, sel: usize, remove: bool },
+    Input { title: String, text: String, what: Input },
+}
+
+struct Find {
+    query: String,
+    result: (Option<usize>, usize),
+    focus: bool,
+}
+
+struct Shot {
+    path: std::path::PathBuf,
+    frames: u32,
+    requested: bool,
+    done: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Chord {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    key: Key,
+}
+
+fn parse_chord(s: &str) -> Chord {
+    let mut c = Chord { ctrl: false, shift: false, alt: false, key: Key::Escape };
+    for p in s.split('+') {
+        match p {
+            "ctrl" => c.ctrl = true,
+            "shift" => c.shift = true,
+            "alt" => c.alt = true,
+            k => {
+                c.key = match k {
+                    "enter" => Key::Enter,
+                    "tab" => Key::Tab,
+                    "pageup" => Key::PageUp,
+                    "pagedown" => Key::PageDown,
+                    "home" => Key::Home,
+                    "end" => Key::End,
+                    "left" => Key::ArrowLeft,
+                    "right" => Key::ArrowRight,
+                    "up" => Key::ArrowUp,
+                    "down" => Key::ArrowDown,
+                    "comma" => Key::Comma,
+                    "period" => Key::Period,
+                    "slash" => Key::Slash,
+                    "minus" => Key::Minus,
+                    "equals" => Key::Equals,
+                    "[" => Key::OpenBracket,
+                    "]" => Key::CloseBracket,
+                    "f3" => Key::F3,
+                    "plus" => Key::Plus,
+                    d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => Key::from_name(d).unwrap_or(Key::Escape),
+                    other => Key::from_name(&other.to_uppercase()).unwrap_or(Key::Escape),
+                }
+            }
+        }
+    }
+    c
+}
+
+fn chord_label(s: &str) -> String {
+    s.split('+')
+        .map(|p| match p {
+            "ctrl" => "Ctrl".to_string(),
+            "shift" => "Shift".to_string(),
+            "alt" => "Alt".to_string(),
+            "pageup" => "PgUp".to_string(),
+            "pagedown" => "PgDn".to_string(),
+            "comma" => ",".to_string(),
+            "period" => ".".to_string(),
+            "slash" => "/".to_string(),
+            "minus" => "-".to_string(),
+            "equals" => "=".to_string(),
+            "left" => "←".to_string(),
+            "right" => "→".to_string(),
+            "up" => "↑".to_string(),
+            "down" => "↓".to_string(),
+            o => {
+                let mut c = o.chars();
+                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Default Linux shortcuts. The Mac app's `cmd` combinations are moved to Ctrl+Shift (and
+/// Ctrl+Alt where two would collide), because plain Ctrl keys belong to the shell.
+const KEYMAP: &[(&str, &str)] = &[
+    ("ctrl+shift+w", "client.close"),
+    ("ctrl+shift+p", "client.palette.toggle"),
+    ("ctrl+comma", "client.settings"),
+    ("f1", "client.key_hints.show"),
+    ("ctrl+shift+n", "session.new"),
+    ("ctrl+alt+n", "session.new.on_host"),
+    ("ctrl+shift+k", "session.switch"),
+    ("ctrl+alt+shift+t", "session.undo_close"),
+    ("ctrl+shift+t", "client.tab.new"),
+    ("ctrl+alt+w", "client.tab.close"),
+    ("ctrl+tab", "client.tab.next"),
+    ("ctrl+shift+tab", "client.tab.previous"),
+    ("alt+1", "client.tab.goto:1"),
+    ("alt+2", "client.tab.goto:2"),
+    ("alt+3", "client.tab.goto:3"),
+    ("alt+4", "client.tab.goto:4"),
+    ("alt+5", "client.tab.goto:5"),
+    ("alt+6", "client.tab.goto:6"),
+    ("alt+7", "client.tab.goto:7"),
+    ("alt+8", "client.tab.goto:8"),
+    ("alt+9", "client.tab.goto:9"),
+    ("ctrl+shift+pageup", "client.tab.move.backward"),
+    ("ctrl+shift+pagedown", "client.tab.move.forward"),
+    ("ctrl+alt+u", "client.tab.unread"),
+    ("ctrl+shift+d", "pane.split.right"),
+    ("ctrl+shift+e", "pane.split.down"),
+    ("ctrl+alt+shift+left", "pane.split.left"),
+    ("ctrl+alt+shift+right", "pane.split.right"),
+    ("ctrl+alt+shift+up", "pane.split.up"),
+    ("ctrl+alt+shift+down", "pane.split.down"),
+    ("ctrl+alt+enter", "pane.split.auto"),
+    ("ctrl+shift+left", "pane.focus.left"),
+    ("ctrl+shift+right", "pane.focus.right"),
+    ("ctrl+shift+up", "pane.focus.up"),
+    ("ctrl+shift+down", "pane.focus.down"),
+    ("ctrl+shift+]", "pane.focus_next"),
+    ("ctrl+shift+[", "pane.focus_previous"),
+    ("ctrl+alt+[", "client.navigate.back"),
+    ("ctrl+alt+]", "client.navigate.forward"),
+    ("ctrl+shift+enter", "pane.zoom"),
+    ("ctrl+shift+g", "pane.go_to_directory"),
+    ("ctrl+alt+i", "pane.insert_path"),
+    ("ctrl+shift+c", "pane.copy"),
+    ("ctrl+shift+v", "pane.paste"),
+    ("ctrl+shift+a", "pane.select_all"),
+    ("shift+pageup", "client.scroll.page_up"),
+    ("shift+pagedown", "client.scroll.page_down"),
+    ("shift+home", "client.scroll.top"),
+    ("shift+end", "client.scroll.bottom"),
+    ("ctrl+shift+f", "client.find.open"),
+    ("f3", "client.find.next"),
+    ("shift+f3", "client.find.previous"),
+    ("ctrl+shift+equals", "client.font.increase"),
+    ("ctrl+shift+minus", "client.font.decrease"),
+    ("ctrl+shift+0", "client.font.reset"),
+    // Ghostty's Linux font keys, which the original's terminal core uses.
+    ("ctrl+equals", "client.font.increase"),
+    ("ctrl+plus", "client.font.increase"),
+    ("ctrl+minus", "client.font.decrease"),
+    ("ctrl+0", "client.font.reset"),
+    ("ctrl+shift+slash", "client.sidebar.toggle"),
+    ("ctrl+shift+period", "client.sidebar.activity.toggle"),
+    ("ctrl+alt+f", "client.sidebar.filter.focus"),
+    ("ctrl+shift+s", "client.tab_style.toggle"),
+];
+
+/// The actions the palette lists: (name, title, group). Names are the original's.
+const ACTIONS: &[(&str, &str, &str)] = &[
+    ("client.palette.toggle", "Command Palette…", "App"),
+    ("client.settings", "Settings…", "App"),
+    ("client.key_hints.show", "Show Keyboard Shortcuts", "App"),
+    ("client.version.copy", "Copy Version Info", "App"),
+    ("client.close", "Close", "Window"),
+    ("session.new", "New Session", "Session"),
+    ("session.new.on_host", "New Session on Host…", "Session"),
+    ("session.switch", "Change Session…", "Session"),
+    ("session.next", "Next Session", "Session"),
+    ("session.previous", "Previous Session", "Session"),
+    ("session.rename", "Rename Session", "Session"),
+    ("session.close", "Close Session", "Session"),
+    ("session.undo_close", "Undo Close", "Session"),
+    ("session.refresh", "Refresh Sessions", "Session"),
+    ("session.collapse", "Collapse Session", "Session"),
+    ("session.expand", "Expand Session", "Session"),
+    ("session.collapse_others", "Collapse Other Sessions", "Session"),
+    ("client.host.add", "Add Remote Host…", "Host"),
+    ("client.host.remove", "Remove Host…", "Host"),
+    ("client.tab.new", "New Tab", "Tab"),
+    ("client.tab.close", "Close Tab", "Tab"),
+    ("client.tab.close_others", "Close Other Tabs", "Tab"),
+    ("client.tab.rename", "Rename Tab", "Tab"),
+    ("client.tab.next", "Show Next Tab", "Tab"),
+    ("client.tab.previous", "Show Previous Tab", "Tab"),
+    ("client.tab.move.backward", "Move Tab Backward", "Tab"),
+    ("client.tab.move.forward", "Move Tab Forward", "Tab"),
+    ("client.tab.move_to_previous_session", "Move Tab to Previous Session", "Tab"),
+    ("client.tab.move_to_next_session", "Move Tab to Next Session", "Tab"),
+    ("client.tab.unread", "Mark as Unread", "Tab"),
+    ("pane.split.left", "Split Pane Left", "Pane"),
+    ("pane.split.right", "Split Pane Right", "Pane"),
+    ("pane.split.up", "Split Pane Up", "Pane"),
+    ("pane.split.down", "Split Pane Down", "Pane"),
+    ("pane.split.auto", "Split Pane Best Fit", "Pane"),
+    ("pane.focus.left", "Focus Pane Left", "Pane"),
+    ("pane.focus.right", "Focus Pane Right", "Pane"),
+    ("pane.focus.up", "Focus Pane Up", "Pane"),
+    ("pane.focus.down", "Focus Pane Down", "Pane"),
+    ("pane.focus_next", "Focus Next Pane", "Pane"),
+    ("pane.focus_previous", "Focus Previous Pane", "Pane"),
+    ("client.navigate.back", "Navigate Back", "Pane"),
+    ("client.navigate.forward", "Navigate Forward", "Pane"),
+    ("pane.move.left", "Move Pane Left", "Pane"),
+    ("pane.move.right", "Move Pane Right", "Pane"),
+    ("pane.move.up", "Move Pane Up", "Pane"),
+    ("pane.move.down", "Move Pane Down", "Pane"),
+    ("pane.zoom", "Zoom Pane", "Pane"),
+    ("pane.close", "Close Pane", "Pane"),
+    ("pane.close_others", "Close Other Panes", "Pane"),
+    ("pane.balance", "Balance Splits", "Pane"),
+    ("pane.resize.left", "Resize Pane Left", "Pane"),
+    ("pane.resize.right", "Resize Pane Right", "Pane"),
+    ("pane.resize.up", "Resize Pane Up", "Pane"),
+    ("pane.resize.down", "Resize Pane Down", "Pane"),
+    ("pane.move_to_new_tab", "Move Pane to New Tab", "Pane"),
+    ("pane.go_to_directory", "Go to Directory…", "Pane"),
+    ("pane.insert_path", "Insert Path…", "Pane"),
+    ("pane.copy_id", "Copy Block ID", "Pane"),
+    ("pane.rename", "Rename Pane", "Pane"),
+    ("pane.paste", "Paste into Pane", "Pane"),
+    ("pane.copy", "Copy from Pane", "Pane"),
+    ("pane.select_all", "Select All in Pane", "Pane"),
+    ("client.scroll.page_up", "Scroll Page Up", "Pane"),
+    ("client.scroll.page_down", "Scroll Page Down", "Pane"),
+    ("client.scroll.top", "Scroll to Top", "Pane"),
+    ("client.scroll.bottom", "Scroll to Bottom", "Pane"),
+    ("com.superlogical.terminal.clear", "Clear Terminal", "Pane"),
+    ("client.find.open", "Find…", "Find"),
+    ("client.find.next", "Find Next", "Find"),
+    ("client.find.previous", "Find Previous", "Find"),
+    ("client.font.increase", "Increase Font Size", "View"),
+    ("client.font.decrease", "Decrease Font Size", "View"),
+    ("client.font.reset", "Reset Font Size", "View"),
+    ("client.sidebar.toggle", "Toggle Sidebar", "View"),
+    ("client.sidebar.activity.toggle", "Toggle Activity", "View"),
+    ("client.sidebar.activity.by_session", "Show Activity by Session", "View"),
+    ("client.sidebar.activity.by_priority", "Show Activity by Priority", "View"),
+    ("client.sidebar.filter.focus", "Focus Tab Filter", "View"),
+    ("client.tab_style.toggle", "Toggle Toolbar Layout", "View"),
+    ("client.theme.change", "Change Theme…", "View"),
+    ("client.appearance.switch_mode", "Switch Appearance Mode", "View"),
+];
+
+fn shortcut_of(action: &str) -> Option<&'static str> {
+    KEYMAP.iter().find(|(_, a)| *a == action).map(|(k, _)| *k)
+}
+
+fn fuzzy(hay: &str, needle: &str) -> bool {
+    let hay = hay.to_lowercase();
+    needle.to_lowercase().split_whitespace().all(|w| hay.contains(w))
+}
+
+fn state_dir() -> std::path::PathBuf {
+    dirs::state_dir().unwrap_or_else(|| std::path::PathBuf::from(term::home()).join(".local/state")).join("rex-linux")
+}
+
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    f.write_all(bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn c32(c: ghostty_vt::style::RgbColor) -> Color32 {
+    Color32::from_rgb(c.r, c.g, c.b)
+}
+
+fn short_path(p: &str) -> String {
+    let home = term::home();
+    if p == home {
+        "~".into()
+    } else if let Some(r) = p.strip_prefix(&(home + "/")) {
+        format!("~/{r}")
+    } else {
+        p.to_string()
+    }
+}
+
+/// The system's monospace font, plus a Nerd Font for prompt symbols when one is installed.
+fn install_fonts(ctx: &egui::Context, family: &str) {
+    let run = |args: &[&str]| {
+        std::process::Command::new(args[0]).args(&args[1..]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    // No spacing filter here: coding fonts like Iosevka/Pragmasevka are "dual" (spacing=90), not mono.
+    let pattern = if family.is_empty() { "monospace".to_string() } else { format!("{family}:style=Regular") };
+    let mono = run(&["fc-match", "-f", "%{file}", &pattern]).filter(|f| !f.is_empty());
+    let first = |o: String| {
+        let files: Vec<String> = o.lines().map(|l| l.trim_end_matches(&[':', ' '][..]).to_string()).filter(|l| !l.is_empty()).collect();
+        files.iter().find(|f| f.contains("Regular")).or(files.first()).cloned()
+    };
+    let nerd = run(&["fc-list", ":charset=e0b0 f015:spacing=mono", "file"]).and_then(first).or_else(|| run(&["fc-list", ":charset=e0b0 f015", "file"]).and_then(first));
+    let mut fonts = egui::FontDefinitions::default();
+    let mut add = |name: &str, path: Option<String>, front: bool| {
+        let Some(bytes) = path.and_then(|p| std::fs::read(p).ok()) else { return };
+        fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+        for fam in [egui::FontFamily::Monospace, egui::FontFamily::Proportional] {
+            let list = fonts.families.entry(fam.clone()).or_default();
+            if front && fam == egui::FontFamily::Monospace {
+                list.insert(0, name.into());
+            } else {
+                list.push(name.into());
+            }
+        }
+    };
+    add("system-mono", mono, true);
+    add("nerd-symbols", nerd, false);
+    ctx.set_fonts(fonts);
+}
+
+fn chevron(p: &egui::Painter, c: Pos2, open: bool, col: Color32) {
+    let pts = if open {
+        vec![c + vec2(-3.5, -2.0), c + vec2(3.5, -2.0), c + vec2(0.0, 2.5)]
+    } else {
+        vec![c + vec2(-2.0, -3.5), c + vec2(2.5, 0.0), c + vec2(-2.0, 3.5)]
+    };
+    p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+}
+
+pub struct RexApp {
+    sessions: Vec<Session>,
+    current: usize,
+    next_id: u64,
+    terms: HashMap<BlockId, Term>,
+    pending: HashMap<BlockId, Pending>,
+    settings: Settings,
+    themes: Vec<Theme>,
+    overlay: Overlay,
+    find: Option<Find>,
+    closed: Vec<(u64, String)>,
+    history: Vec<(u64, u64, BlockId)>,
+    hist_pos: usize,
+    notice: Option<(String, f64)>,
+    shot: Option<Shot>,
+    rects: Vec<(BlockId, layout::Rect)>,
+    cell: Vec2,
+    drag_anchor: Option<(BlockId, (u16, u32))>,
+    scroll_acc: f32,
+    filter: String,
+    focus_filter: bool,
+    settings_open: bool,
+    shortcuts_open: bool,
+    shortcut_filter: String,
+    families: Option<Vec<String>>,
+    persist: bool,
+    last_save: f64,
+    last_check: f64,
+    keymap: Vec<(Chord, &'static str)>,
+    last_term_size: (u16, u16),
+    ctx: egui::Context,
+    servers: Vec<RexServer>,
+    /// Server object IDs (sessions, windows, blocks) and the app's own numbers for them.
+    rids: HashMap<String, u64>,
+    streams: std::collections::HashSet<String>,
+    owned: std::collections::HashSet<String>,
+    select_rex: Option<String>,
+    conn_ch: (std::sync::mpsc::Sender<ConnResult>, std::sync::mpsc::Receiver<ConnResult>),
+    ctl_ch: (std::sync::mpsc::Sender<CtlResult>, std::sync::mpsc::Receiver<CtlResult>),
+    connecting: std::collections::HashSet<String>,
+}
+
+impl RexApp {
+    pub fn new(ctx: &egui::Context, screenshot: Option<std::path::PathBuf>) -> Self {
+        let mut app = RexApp {
+            sessions: Vec::new(),
+            current: 0,
+            next_id: 1,
+            terms: HashMap::new(),
+            pending: HashMap::new(),
+            settings: Settings::default(),
+            themes: theme::all(),
+            overlay: Overlay::None,
+            find: None,
+            closed: Vec::new(),
+            history: Vec::new(),
+            hist_pos: 0,
+            notice: None,
+            shot: None,
+            rects: Vec::new(),
+            cell: vec2(8.0, 16.0),
+            drag_anchor: None,
+            scroll_acc: 0.0,
+            filter: String::new(),
+            focus_filter: false,
+            settings_open: false,
+            shortcuts_open: false,
+            shortcut_filter: String::new(),
+            families: None,
+            persist: screenshot.is_none(),
+            last_save: 0.0,
+            last_check: 0.0,
+            keymap: KEYMAP.iter().map(|(k, a)| (parse_chord(k), *a)).collect(),
+            last_term_size: (24, 80),
+            ctx: ctx.clone(),
+            servers: Vec::new(),
+            rids: HashMap::new(),
+            streams: Default::default(),
+            owned: Default::default(),
+            select_rex: None,
+            conn_ch: std::sync::mpsc::channel(),
+            ctl_ch: std::sync::mpsc::channel(),
+            connecting: Default::default(),
+        };
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        match screenshot {
+            Some(path) => {
+                app.demo();
+                // For checking against a real Rex server: REX_DEMO_HOST=<ssh host>.
+                if let Ok(h) = std::env::var("REX_DEMO_HOST") {
+                    app.rex_connect(h.clone(), rex::Target::Ssh(h), true);
+                }
+                app.shot = Some(Shot { path, frames: 0, requested: false, done: Arc::new(AtomicBool::new(false)) });
+            }
+            None => {
+                if !app.load() {
+                    app.new_session(None);
+                }
+                // Keepers of panes the app no longer knows (e.g. lost state) would run forever.
+                let mut keep = std::collections::HashSet::new();
+                for s in &app.sessions {
+                    for w in &s.windows {
+                        let mut ids = Vec::new();
+                        w.root.leaves(&mut ids);
+                        keep.extend(ids);
+                    }
+                }
+                crate::hold::end_orphans(&keep);
+                // A Rex server on this computer, and saved hosts that run one, show their sessions.
+                if let Some(t) = rex::Target::local() {
+                    app.rex_connect("This computer".into(), t, false);
+                }
+                for h in app.settings.hosts.clone() {
+                    app.rex_connect(h.name.clone(), rex::Target::Ssh(h.address.clone()), false);
+                }
+            }
+        }
+        install_fonts(ctx, &app.settings.font_family);
+        app
+    }
+
+    /// Monospace font families installed on this computer.
+    fn font_families() -> Vec<String> {
+        // fontconfig spacing: 90 dual (Iosevka family), 100 mono, 110 charcell.
+        let out = std::process::Command::new("fc-list").args([":", "family", "spacing"]).output().ok();
+        let mut v: Vec<String> = out
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter_map(|l| {
+                        let (fam, spacing) = l.rsplit_once(":spacing=")?;
+                        (spacing.trim().parse::<u32>().ok()? >= 90).then(|| fam.split(',').next().unwrap_or(fam).trim().to_string())
+                    })
+                    .filter(|f| !f.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort_by_key(|f| f.to_lowercase());
+        v.dedup();
+        v
+    }
+
+    // ---------- model helpers ----------
+
+    fn alloc(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id - 1
+    }
+
+    fn theme(&self) -> &Theme {
+        let id = match self.settings.appearance {
+            Appearance::Dark => &self.settings.theme_dark,
+            Appearance::Light => &self.settings.theme_light,
+        };
+        self.themes.iter().find(|t| &t.id == id).unwrap_or(&self.themes[0])
+    }
+
+    fn new_block(&mut self, cwd: String) -> BlockId {
+        let id = self.alloc();
+        self.pending.insert(id, Pending { cwd, label: None, snapshot: None, resume: None, typed: None });
+        id
+    }
+
+    fn new_window(&mut self, cwd: String) -> Window {
+        let b = self.new_block(cwd);
+        Window { id: self.alloc(), label: None, root: Node::Leaf(b), focused: b, zoomed: false, unread: false }
+    }
+
+    fn new_session(&mut self, name: Option<String>) {
+        let w = self.new_window(term::home());
+        let id = self.alloc();
+        let n = name.unwrap_or_else(|| format!("Session {}", self.sessions.len() + 1));
+        self.sessions.push(Session { id, name: n, windows: vec![w], active: 0, collapsed: false, host: None, rex: None });
+        self.current = self.sessions.len() - 1;
+    }
+
+    /// Opens a session on a host: on its Rex server when it runs one, else a plain SSH shell.
+    fn open_host(&mut self, host: Host) {
+        if let Some(sv) = self.servers.iter_mut().find(|s| s.name == host.name) {
+            let id = sv.ctl.request("session.create", serde_json::json!({"initial_windows": [{"layout": {"block": {"flavor": rex::TERMINAL_FLAVOR}}}]}));
+            sv.reqs.insert(id, Req::Create);
+            return;
+        }
+        self.rex_connect(host.name.clone(), rex::Target::Ssh(host.address.clone()), true);
+    }
+
+    fn rex_connect(&mut self, name: String, target: rex::Target, create: bool) {
+        if !self.connecting.insert(name.clone()) {
+            return;
+        }
+        let tx = self.ctl_ch.0.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let c2 = ctx.clone();
+            let r = rex::Control::connect(&target, move || c2.request_repaint());
+            let _ = tx.send((name, target, create, r));
+            ctx.request_repaint();
+        });
+    }
+
+    fn rid(&mut self, server_id: &str) -> u64 {
+        if let Some(i) = self.rids.get(server_id) {
+            return *i;
+        }
+        let i = self.alloc();
+        self.rids.insert(server_id.to_string(), i);
+        i
+    }
+
+    fn server_id_of(&self, id: u64) -> Option<String> {
+        self.rids.iter().find(|(_, v)| **v == id).map(|(k, _)| k.clone())
+    }
+
+    fn rex_request(&mut self, server: &str, method: &str, payload: serde_json::Value, req: Req) {
+        if let Some(sv) = self.servers.iter_mut().find(|s| s.name == server) {
+            let id = sv.ctl.request(method, payload);
+            sv.reqs.insert(id, req);
+        }
+    }
+
+    /// Mirrors a session's view from its server into the app's sessions, tabs and panes.
+    fn apply_view(&mut self, server: &str, v: &serde_json::Value) {
+        let view = rex::parse_view(v);
+        let Some(sid) = v["session_id"].as_str().map(str::to_string) else { return };
+        fn conv(app: &mut RexApp, n: &rex::ViewNode) -> Node {
+            match n {
+                rex::ViewNode::Block(b) => Node::Leaf(app.rid(b)),
+                rex::ViewNode::Split { horizontal, ratio, before, after } => Node::Split { horizontal: *horizontal, ratio: *ratio, a: Box::new(conv(app, before)), b: Box::new(conv(app, after)) },
+            }
+        }
+        let old = self.sessions.iter().position(|s| s.rex.as_ref().is_some_and(|r| r.session_id == sid));
+        if let Some(i) = old {
+            if self.sessions[i].rex.as_ref().unwrap().revision > view.revision {
+                return; // an older view than the one shown
+            }
+        }
+        let mut windows = Vec::new();
+        let mut active = 0;
+        for w in &view.windows {
+            let Some(layout) = &w.layout else { continue };
+            let root = conv(self, layout);
+            let mut leaves = Vec::new();
+            root.leaves(&mut leaves);
+            let focused = w.focused.as_deref().map(|b| self.rid(b)).filter(|b| leaves.contains(b)).unwrap_or(leaves[0]);
+            let id = self.rid(&w.id);
+            if view.active.as_deref() == Some(w.id.as_str()) {
+                active = windows.len();
+            }
+            let unread = old.and_then(|i| self.sessions[i].windows.iter().find(|x| x.id == id)).is_some_and(|x| x.unread);
+            // The server's default label ("Window 89abcdef") reads worse than the terminal's title.
+            let default_label = w.label.strip_prefix("Window ").is_some_and(|h| h.len() == 8 && h.chars().all(|c| c.is_ascii_hexdigit()));
+            let label = (!w.label.is_empty() && !default_label).then(|| w.label.clone());
+            windows.push(Window { id, label, root, focused, zoomed: w.zoomed.is_some(), unread });
+        }
+        let mut blocks = Vec::new();
+        for w in &windows {
+            w.root.leaves(&mut blocks);
+        }
+        // Panes whose blocks left the view go away (the server closed them).
+        let gone: Vec<BlockId> = old
+            .map(|i| self.sessions[i].windows.iter().flat_map(|w| {
+                let mut l = Vec::new();
+                w.root.leaves(&mut l);
+                l
+            }).filter(|b| !blocks.contains(b)).collect())
+            .unwrap_or_default();
+        for b in gone {
+            self.terms.remove(&b);
+            if let Some(k) = self.server_id_of(b) {
+                self.streams.remove(&k);
+            }
+        }
+        let sent = (windows.get(active).map(|w| w.id), windows.get(active).map(|w| w.focused));
+        let link = RexLink { server: server.to_string(), session_id: sid.clone(), revision: view.revision, sent };
+        let id = self.rid(&sid);
+        let name = if view.label.is_empty() { "session".to_string() } else { view.label.clone() };
+        if windows.is_empty() {
+            if let Some(i) = old {
+                self.sessions.remove(i);
+                self.current = self.current.min(self.sessions.len().saturating_sub(1));
+            }
+            return;
+        }
+        match old {
+            Some(i) => {
+                let s = &mut self.sessions[i];
+                s.name = name;
+                s.windows = windows;
+                s.active = active;
+                s.rex = Some(link);
+            }
+            None => {
+                self.sessions.push(Session { id, name, windows, active, collapsed: false, host: None, rex: Some(link) });
+            }
+        }
+        if self.select_rex.as_deref() == Some(sid.as_str()) {
+            self.select_rex = None;
+            self.current = self.sessions.iter().position(|s| s.id == id).unwrap_or(self.current);
+            self.remember();
+        }
+        // A data stream for every terminal, so output and status reach the app.
+        for b in blocks {
+            let Some(bid) = self.server_id_of(b) else { continue };
+            if self.streams.insert(bid.clone()) {
+                let payload = serde_json::json!({"session_id": sid, "block_id": bid, "data_ref_id": "terminal", "subprotocol": "rex.data.terminal.v1"});
+                self.rex_request(server, "data.connect", payload, Req::Ticket(sid.clone(), bid));
+            }
+        }
+    }
+
+    /// Answers and events from every Rex server.
+    fn pump_rex(&mut self) {
+        while let Ok((name, target, create, r)) = self.ctl_ch.1.try_recv() {
+            self.connecting.remove(&name);
+            match r {
+                Ok((ctl, rx)) => {
+                    let mut sv = RexServer { name: name.clone(), target, ctl, rx, reqs: HashMap::new() };
+                    let id = sv.ctl.request("session.attach_all", serde_json::json!({"event_scope": "session"}));
+                    sv.reqs.insert(id, Req::Other("watching sessions"));
+                    let id = sv.ctl.request("session.list", serde_json::json!({}));
+                    sv.reqs.insert(id, Req::List);
+                    if create {
+                        let id = sv.ctl.request("session.create", serde_json::json!({"initial_windows": [{"layout": {"block": {"flavor": rex::TERMINAL_FLAVOR}}}]}));
+                        sv.reqs.insert(id, Req::Create);
+                    }
+                    self.servers.push(sv);
+                }
+                Err(e) if create => {
+                    // No Rex server there: a plain SSH session instead.
+                    let ctx = self.ctx.clone();
+                    self.notice(&ctx, format!("{name}: no Rex server ({e}); opened a plain SSH session"));
+                    if let Some(h) = self.settings.hosts.iter().find(|h| h.name == name).cloned().or_else(|| match &target {
+                        rex::Target::Ssh(a) => Some(Host { name: name.clone(), address: a.clone() }),
+                        _ => None,
+                    }) {
+                        self.new_session_on(h);
+                    }
+                }
+                Err(_) => {} // a saved host without Rex: nothing to show
+            }
+        }
+        while let Ok((server, sid, bid, r)) = self.conn_ch.1.try_recv() {
+            let id = self.rid(&bid);
+            let th = self.theme().clone();
+            let Some(sv) = self.servers.iter().find(|s| s.name == server) else { continue };
+            match r.and_then(|c| Term::rex(id, sv.ctl.clone(), sid.clone(), bid.clone(), c, &th)) {
+                Ok(t) => {
+                    self.terms.insert(id, t);
+                }
+                Err(e) => {
+                    self.streams.remove(&bid);
+                    let ctx = self.ctx.clone();
+                    self.notice(&ctx, format!("{server}: couldn't open a terminal: {e}"));
+                }
+            }
+        }
+        let mut i = 0;
+        while i < self.servers.len() {
+            let mut msgs = Vec::new();
+            while let Ok(m) = self.servers[i].rx.try_recv() {
+                msgs.push(m);
+            }
+            let name = self.servers[i].name.clone();
+            let mut closed = None;
+            for m in msgs {
+                match m {
+                    rex::Incoming::Response { id, result } => {
+                        let req = self.servers[i].reqs.remove(&id);
+                        match (req, result) {
+                            (Some(Req::List), Ok(v)) => {
+                                for s in v["sessions"].as_array().cloned().unwrap_or_default() {
+                                    let sid = s["session_id"].as_str().unwrap_or_default().to_string();
+                                    self.rex_request(&name, "session.attach", serde_json::json!({"session_id": sid}), Req::Attach);
+                                }
+                            }
+                            (Some(Req::Attach), Ok(v)) => self.apply_view(&name, &v["view"]),
+                            (Some(Req::View(_)), Ok(v)) => self.apply_view(&name, &v),
+                            (Some(Req::Create), Ok(v)) => {
+                                let sid = v["session_id"].as_str().unwrap_or_default().to_string();
+                                self.select_rex = Some(sid.clone());
+                                self.rex_request(&name, "session.attach", serde_json::json!({"session_id": sid}), Req::Attach);
+                            }
+                            (Some(Req::Ticket(sid, bid)), Ok(v)) => {
+                                let ticket = v["ticket"].as_str().unwrap_or_default().to_string();
+                                let target = self.servers[i].target.clone();
+                                let (tx, ctx, server) = (self.conn_ch.0.clone(), self.ctx.clone(), name.clone());
+                                std::thread::spawn(move || {
+                                    let c2 = ctx.clone();
+                                    let r = rex::open_terminal(&target, &ticket, move || c2.request_repaint());
+                                    let _ = tx.send((server, sid, bid, r));
+                                    ctx.request_repaint();
+                                });
+                            }
+                            (Some(Req::Ticket(_, bid)), Err(_)) => {
+                                self.streams.remove(&bid);
+                            }
+                            (_, Err(e)) => {
+                                let ctx = self.ctx.clone();
+                                self.notice(&ctx, format!("{name}: {e}"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    rex::Incoming::Event(ev) => self.rex_event(&name, &ev),
+                    rex::Incoming::Closed(why) => closed = Some(why),
+                }
+            }
+            if let Some(why) = closed {
+                // Its sessions keep running there; they come back when the host is opened again.
+                let ctx = self.ctx.clone();
+                self.notice(&ctx, format!("Lost the connection to {name} ({why})"));
+                let gone: Vec<usize> = (0..self.sessions.len()).filter(|k| self.sessions[*k].rex.as_ref().is_some_and(|r| r.server == name)).collect();
+                for k in gone.into_iter().rev() {
+                    for w in self.sessions[k].windows.clone() {
+                        let mut l = Vec::new();
+                        w.root.leaves(&mut l);
+                        for b in l {
+                            self.terms.remove(&b);
+                        }
+                    }
+                    self.sessions.remove(k);
+                }
+                self.streams.clear();
+                if self.sessions.is_empty() {
+                    self.new_session(None);
+                }
+                self.current = self.current.min(self.sessions.len() - 1);
+                self.servers.remove(i);
+                continue;
+            }
+            i += 1;
+        }
+        self.sync_rex_focus();
+    }
+
+    fn rex_event(&mut self, server: &str, ev: &serde_json::Value) {
+        match ev["type"].as_str() {
+            Some("session_event") => {
+                let sid = ev["payload"]["session_id"].as_str().unwrap_or_default().to_string();
+                let inner = &ev["payload"]["event"];
+                if inner["type"] == "session_view_changed" {
+                    let rev = inner["payload"]["revision"].as_u64().unwrap_or(0);
+                    let have = self.sessions.iter().find_map(|s| s.rex.as_ref().filter(|r| r.session_id == sid).map(|r| r.revision));
+                    if have.is_none_or(|h| rev > h) {
+                        self.rex_request(server, "session.view", serde_json::json!({"session_id": sid}), Req::View(sid.clone()));
+                    }
+                }
+            }
+            Some("session_created") => {
+                let sid = ev["payload"]["session"]["session_id"].as_str().unwrap_or_default().to_string();
+                self.rex_request(server, "session.attach", serde_json::json!({"session_id": sid}), Req::Attach);
+            }
+            Some("session_destroyed") => {
+                let sid = ev["payload"]["session_id"].as_str().unwrap_or_default();
+                if let Some(i) = self.sessions.iter().position(|s| s.rex.as_ref().is_some_and(|r| r.session_id == sid)) {
+                    for w in self.sessions[i].windows.clone() {
+                        let mut l = Vec::new();
+                        w.root.leaves(&mut l);
+                        for b in l {
+                            self.terms.remove(&b);
+                        }
+                    }
+                    self.sessions.remove(i);
+                    if self.sessions.is_empty() {
+                        self.new_session(None);
+                    }
+                    self.current = self.current.min(self.sessions.len() - 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Tab and pane focus chosen here go to the server, so every client agrees.
+    fn sync_rex_focus(&mut self) {
+        let Some(s) = self.sessions.get(self.current) else { return };
+        let Some(link) = s.rex.clone() else { return };
+        let Some(w) = s.windows.get(s.active) else { return };
+        let (wid, bid) = (w.id, w.focused);
+        if link.sent == (Some(wid), Some(bid)) {
+            return;
+        }
+        if let Some(r) = self.sessions[self.current].rex.as_mut() {
+            r.sent = (Some(wid), Some(bid));
+        }
+        if let Some(b) = self.server_id_of(bid) {
+            self.rex_request(&link.server, "session.focus_block", serde_json::json!({"session_id": link.session_id, "block_id": b}), Req::Other("focus"));
+        }
+    }
+
+    /// Actions on a session of a Rex server go to the server, which answers with a new view.
+    /// Returns false for actions that stay in this app.
+    fn rex_action(&mut self, name: &str) -> bool {
+        let Some(link) = self.session().and_then(|s| s.rex.clone()) else { return false };
+        let (server, sid) = (link.server.clone(), link.session_id.clone());
+        let focused = self.focused().and_then(|f| self.server_id_of(f));
+        let window = self.window().and_then(|w| self.server_id_of(w.id));
+        let shell = serde_json::json!({"block": {"flavor": rex::TERMINAL_FLAVOR}});
+        let (method, payload) = match name {
+            n if n.starts_with("pane.split.") => {
+                let (direction, side) = match &n[11..] {
+                    "left" => ("horizontal", "before"),
+                    "up" => ("vertical", "before"),
+                    "down" => ("vertical", "after"),
+                    "auto" => {
+                        let r = self.focused().and_then(|f| self.rects.iter().find(|(id, _)| *id == f).map(|(_, r)| *r));
+                        if r.is_some_and(|r| r.h > r.w * 0.6) { ("vertical", "after") } else { ("horizontal", "after") }
+                    }
+                    _ => ("horizontal", "after"),
+                };
+                ("session.new_split", serde_json::json!({"session_id": sid, "anchor_id": focused, "direction": direction, "side": side, "layout": shell, "focus": true}))
+            }
+            "client.tab.new" => ("session.new_window", serde_json::json!({"session_id": sid, "layout": shell})),
+            "pane.close" | "client.close" => ("block.close", serde_json::json!({"session_id": sid, "block_id": focused, "undoable": true})),
+            "client.tab.close" => ("session.close_window", serde_json::json!({"session_id": sid, "window_id": window, "undoable": true})),
+            "session.close" => ("session.destroy", serde_json::json!({"session_id": sid, "undoable": true})),
+            "session.undo_close" => ("client.undo_close", serde_json::json!({})),
+            "pane.zoom" => ("session.zoom_block", serde_json::json!({"session_id": sid, "block_id": focused})),
+            _ => return false,
+        };
+        self.rex_request(&server, method, payload, Req::Other("action"));
+        true
+    }
+
+    fn new_session_on(&mut self, host: Host) {
+        self.new_session(Some(host.name.clone()));
+        let s = self.sessions.last_mut().unwrap();
+        let b = s.windows[0].focused;
+        s.host = Some(host);
+        if let Some(p) = self.pending.get_mut(&b) {
+            p.cwd = "~".into(); // the remote home directory
+        }
+        self.remember();
+    }
+
+    fn host_of(&self, block: BlockId) -> Option<Host> {
+        self.sessions.iter().find(|s| s.windows.iter().any(|w| w.root.contains(block))).and_then(|s| s.host.clone())
+    }
+
+    /// This computer, saved hosts, then ~/.ssh/config aliases not saved yet.
+    fn host_choices(&self, remove: bool) -> Vec<Option<Host>> {
+        let mut v: Vec<Option<Host>> = if remove { Vec::new() } else { vec![None] };
+        v.extend(self.settings.hosts.iter().cloned().map(Some));
+        if !remove {
+            for a in ssh::config_hosts() {
+                if !self.settings.hosts.iter().any(|h| h.address == a) {
+                    v.push(Some(Host { name: a.clone(), address: a }));
+                }
+            }
+        }
+        v
+    }
+
+    fn session(&self) -> Option<&Session> {
+        self.sessions.get(self.current)
+    }
+
+    fn window(&self) -> Option<&Window> {
+        self.session().and_then(|s| s.windows.get(s.active))
+    }
+
+    fn window_mut(&mut self) -> Option<&mut Window> {
+        let s = self.sessions.get_mut(self.current)?;
+        let a = s.active;
+        s.windows.get_mut(a)
+    }
+
+    fn focused(&self) -> Option<BlockId> {
+        self.window().map(|w| w.focused)
+    }
+
+    fn focused_term(&mut self) -> Option<&mut Term> {
+        let f = self.focused()?;
+        self.terms.get_mut(&f)
+    }
+
+    fn focused_cwd(&self) -> String {
+        self.focused().and_then(|f| self.terms.get(&f)).map(|t| t.cwd()).unwrap_or_else(term::home)
+    }
+
+    fn block_title(&self, id: BlockId) -> String {
+        self.terms.get(&id).map(|t| t.display_title()).or_else(|| self.pending.get(&id).and_then(|p| p.label.clone())).unwrap_or_else(|| "shell".into())
+    }
+
+    fn window_title(&self, w: &Window) -> String {
+        w.label.clone().unwrap_or_else(|| self.block_title(w.focused))
+    }
+
+    /// The most pressing record of every pane in a window.
+    fn window_status(&self, w: &Window) -> Option<Record> {
+        let mut ids = Vec::new();
+        w.root.leaves(&mut ids);
+        ids.iter()
+            .filter_map(|id| self.terms.get(id))
+            .filter_map(|t| t.status.headline().map(|(_, r)| r.clone()))
+            .max_by_key(|r| (r.state.priority(), r.seq))
+    }
+
+    fn remember(&mut self) {
+        let Some(s) = self.session() else { return };
+        let Some(w) = s.windows.get(s.active) else { return };
+        let entry = (s.id, w.id, w.focused);
+        if self.history.last() != Some(&entry) {
+            self.history.truncate(self.hist_pos);
+            self.history.push(entry);
+            if self.history.len() > 100 {
+                self.history.remove(0);
+            }
+            self.hist_pos = self.history.len();
+        }
+    }
+
+    fn goto(&mut self, session_id: u64, window_id: u64, block: Option<BlockId>) -> bool {
+        let Some(si) = self.sessions.iter().position(|s| s.id == session_id) else { return false };
+        let Some(wi) = self.sessions[si].windows.iter().position(|w| w.id == window_id) else { return false };
+        self.current = si;
+        self.sessions[si].active = wi;
+        let w = &mut self.sessions[si].windows[wi];
+        w.unread = false;
+        if let Some(b) = block.filter(|b| w.root.contains(*b)) {
+            w.focused = b;
+        }
+        self.acknowledge_focused();
+        true
+    }
+
+    fn acknowledge_focused(&mut self) {
+        if let Some(t) = self.focused_term() {
+            t.status.acknowledge();
+        }
+    }
+
+    fn notice(&mut self, ctx: &egui::Context, text: impl Into<String>) {
+        self.notice = Some((text.into(), ctx.input(|i| i.time)));
+    }
+
+    /// A pane closed on purpose: on a remote host its kept-alive programs end too.
+    fn drop_term(&mut self, id: BlockId, host: Option<&Host>) -> Option<Term> {
+        self.pending.remove(&id);
+        let mut t = self.terms.remove(&id);
+        if let Some(t) = t.as_mut() {
+            t.end();
+        }
+        if let Some(argv) = host.and_then(|h| ssh::kill_argv(&h.address, id)) {
+            let _ = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map(|mut c| std::thread::spawn(move || c.wait()));
+        }
+        t
+    }
+
+    fn close_block(&mut self, block: BlockId) {
+        // Find where it lives.
+        let mut loc = None;
+        for (si, s) in self.sessions.iter().enumerate() {
+            for (wi, w) in s.windows.iter().enumerate() {
+                if w.root.contains(block) {
+                    loc = Some((si, wi));
+                }
+            }
+        }
+        let Some((si, wi)) = loc else { return };
+        let host = self.sessions[si].host.clone();
+        if let Some(t) = self.drop_term(block, host.as_ref()) {
+            self.closed.push((self.sessions[si].id, t.cwd()));
+        }
+        let w = &mut self.sessions[si].windows[wi];
+        if w.root.remove(block) {
+            if w.focused == block {
+                let mut ids = Vec::new();
+                w.root.leaves(&mut ids);
+                w.focused = ids[0];
+            }
+            w.zoomed = false;
+        } else {
+            self.close_window(si, wi);
+        }
+    }
+
+    fn close_window(&mut self, si: usize, wi: usize) {
+        let w = self.sessions[si].windows.remove(wi);
+        let mut ids = Vec::new();
+        w.root.leaves(&mut ids);
+        let host = self.sessions[si].host.clone();
+        for id in ids {
+            if let Some(t) = self.drop_term(id, host.as_ref()) {
+                self.closed.push((self.sessions[si].id, t.cwd()));
+            }
+        }
+        let s = &mut self.sessions[si];
+        if s.windows.is_empty() {
+            self.close_session(si);
+        } else {
+            s.active = s.active.min(s.windows.len() - 1);
+        }
+    }
+
+    fn close_session(&mut self, si: usize) {
+        let s = self.sessions.remove(si);
+        for w in s.windows {
+            let mut ids = Vec::new();
+            w.root.leaves(&mut ids);
+            for id in ids {
+                self.drop_term(id, s.host.as_ref());
+            }
+        }
+        if self.sessions.is_empty() {
+            // shortcut: Rex's "Closing Last Tab" setting isn't offered; a fresh session keeps the window useful.
+            self.new_session(None);
+        }
+        self.current = self.current.min(self.sessions.len() - 1);
+    }
+
+    // ---------- actions ----------
+
+    fn run(&mut self, ctx: &egui::Context, action: &str) {
+        let (name, arg) = action.split_once(':').unwrap_or((action, ""));
+        if self.rex_action(name) {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        match name {
+            "client.palette.toggle" => {
+                self.overlay = match self.overlay {
+                    Overlay::Palette { .. } => Overlay::None,
+                    _ => Overlay::Palette { query: String::new(), sel: 0 },
+                }
+            }
+            "client.settings" => self.settings_open = !self.settings_open,
+            "client.key_hints.show" => self.shortcuts_open = !self.shortcuts_open,
+            "client.version.copy" => {
+                ctx.copy_text(VERSION.into());
+                self.notice(ctx, "Copied version info");
+            }
+            "client.close" => {
+                if let Some(b) = self.focused() {
+                    self.close_block(b);
+                }
+            }
+            "session.new" => {
+                self.new_session(None);
+                self.remember();
+            }
+            "session.new.on_host" => self.overlay = Overlay::Hosts { query: String::new(), sel: 0, remove: false },
+            "client.host.add" => {
+                self.overlay = Overlay::Input { title: "Add Remote Host (ssh://user@host:port)".into(), text: "ssh://".into(), what: Input::AddHost }
+            }
+            "client.host.remove" => {
+                if self.settings.hosts.is_empty() {
+                    self.notice(ctx, "No saved hosts");
+                } else {
+                    self.overlay = Overlay::Hosts { query: String::new(), sel: 0, remove: true };
+                }
+            }
+            "session.switch" => self.overlay = Overlay::Sessions { query: String::new(), sel: self.current },
+            "session.next" | "session.previous" => {
+                let n = self.sessions.len();
+                self.current = if name == "session.next" { (self.current + 1) % n } else { (self.current + n - 1) % n };
+                self.acknowledge_focused();
+                self.remember();
+            }
+            "session.rename" => {
+                if let Some(s) = self.session() {
+                    self.overlay = Overlay::Input { title: "Rename Session".into(), text: s.name.clone(), what: Input::RenameSession(s.id) };
+                }
+            }
+            "session.close" => {
+                let c = self.current;
+                self.close_session(c);
+            }
+            "session.undo_close" => {
+                if let Some((sid, cwd)) = self.closed.pop() {
+                    let w = self.new_window(cwd);
+                    let si = self.sessions.iter().position(|s| s.id == sid).unwrap_or(self.current);
+                    self.sessions[si].windows.push(w);
+                    self.current = si;
+                    self.sessions[si].active = self.sessions[si].windows.len() - 1;
+                } else {
+                    self.notice(ctx, "Nothing to reopen");
+                }
+            }
+            "session.refresh" => ctx.request_repaint(),
+            "session.collapse" | "session.expand" => {
+                let c = name == "session.collapse";
+                if let Some(s) = self.sessions.get_mut(self.current) {
+                    s.collapsed = c;
+                }
+            }
+            "session.collapse_others" => {
+                let cur = self.current;
+                for (i, s) in self.sessions.iter_mut().enumerate() {
+                    s.collapsed = i != cur;
+                }
+            }
+            "client.tab.new" => {
+                let w = self.new_window(self.focused_cwd());
+                if let Some(s) = self.sessions.get_mut(self.current) {
+                    s.windows.insert(s.active + 1, w);
+                    s.active += 1;
+                }
+                self.remember();
+            }
+            "client.tab.close" => {
+                if let Some(s) = self.session() {
+                    let (c, a) = (self.current, s.active);
+                    self.close_window(c, a);
+                }
+            }
+            "client.tab.close_others" => {
+                let c = self.current;
+                while self.sessions[c].windows.len() > 1 {
+                    let keep = self.sessions[c].active;
+                    let victim = if keep == 0 { 1 } else { 0 };
+                    self.close_window(c, victim);
+                }
+            }
+            "client.tab.rename" => {
+                if let Some(w) = self.window() {
+                    let t = self.window_title(w);
+                    self.overlay = Overlay::Input { title: "Rename Tab".into(), text: t, what: Input::RenameTab(w.id) };
+                }
+            }
+            "client.tab.next" | "client.tab.previous" => {
+                if let Some(s) = self.sessions.get_mut(self.current) {
+                    let n = s.windows.len();
+                    s.active = if name.ends_with("next") { (s.active + 1) % n } else { (s.active + n - 1) % n };
+                    s.windows[s.active].unread = false;
+                }
+                self.acknowledge_focused();
+                self.remember();
+            }
+            "client.tab.goto" => {
+                let i: usize = arg.parse().unwrap_or(1);
+                if let Some(s) = self.sessions.get_mut(self.current) {
+                    // 9 is always the last tab, as in most tabbed apps.
+                    let idx = if i == 9 { s.windows.len() - 1 } else { i - 1 };
+                    if idx < s.windows.len() {
+                        s.active = idx;
+                    }
+                }
+                self.acknowledge_focused();
+                self.remember();
+            }
+            "client.tab.move.backward" | "client.tab.move.forward" => {
+                if let Some(s) = self.sessions.get_mut(self.current) {
+                    let a = s.active;
+                    let to = if name.ends_with("forward") { a + 1 } else { a.wrapping_sub(1) };
+                    if to < s.windows.len() {
+                        s.windows.swap(a, to);
+                        s.active = to;
+                    }
+                }
+            }
+            "client.tab.move_to_previous_session" | "client.tab.move_to_next_session" => {
+                let n = self.sessions.len();
+                if n < 2 {
+                    return;
+                }
+                let to = if name.ends_with("next_session") { (self.current + 1) % n } else { (self.current + n - 1) % n };
+                let c = self.current;
+                let a = self.sessions[c].active;
+                let w = self.sessions[c].windows.remove(a);
+                let wid = w.id;
+                let sid = self.sessions[to].id;
+                self.sessions[to].windows.push(w);
+                if self.sessions[c].windows.is_empty() {
+                    self.sessions.remove(c);
+                } else {
+                    self.sessions[c].active = self.sessions[c].active.min(self.sessions[c].windows.len() - 1);
+                }
+                self.goto(sid, wid, None);
+            }
+            "client.tab.unread" => {
+                if let Some(w) = self.window_mut() {
+                    w.unread = !w.unread;
+                }
+            }
+            n if n.starts_with("pane.split.") => {
+                let Some(f) = self.focused() else { return };
+                let dir = match &n[11..] {
+                    "auto" => {
+                        let r = self.rects.iter().find(|(id, _)| *id == f).map(|(_, r)| *r);
+                        match r {
+                            Some(r) if r.h > r.w * 0.6 => Dir::Down,
+                            _ => Dir::Right,
+                        }
+                    }
+                    d => Dir::parse(d).unwrap_or(Dir::Right),
+                };
+                let nb = self.new_block(self.focused_cwd());
+                if let Some(w) = self.window_mut() {
+                    w.root.split(f, nb, dir);
+                    w.focused = nb;
+                    w.zoomed = false;
+                }
+                self.remember();
+            }
+            n if n.starts_with("pane.focus.") || n.starts_with("pane.move.") => {
+                let Some(f) = self.focused() else { return };
+                let dir = Dir::parse(n.rsplit('.').next().unwrap_or("")).unwrap_or(Dir::Right);
+                if let Some(to) = layout::neighbor(&self.rects, f, dir) {
+                    let moving = n.starts_with("pane.move.");
+                    if let Some(w) = self.window_mut() {
+                        if moving {
+                            w.root.swap(f, to);
+                        } else {
+                            w.focused = to;
+                        }
+                    }
+                    self.acknowledge_focused();
+                    self.remember();
+                }
+            }
+            "pane.focus_next" | "pane.focus_previous" => {
+                let next = name == "pane.focus_next";
+                if let Some(w) = self.window_mut() {
+                    let mut ids = Vec::new();
+                    w.root.leaves(&mut ids);
+                    if let Some(i) = ids.iter().position(|x| *x == w.focused) {
+                        let n = ids.len();
+                        w.focused = ids[if next { (i + 1) % n } else { (i + n - 1) % n }];
+                    }
+                }
+                self.acknowledge_focused();
+                self.remember();
+            }
+            "client.navigate.back" | "client.navigate.forward" => {
+                self.remember();
+                let back = name.ends_with("back");
+                let mut pos = self.hist_pos;
+                loop {
+                    if back {
+                        if pos <= 1 {
+                            break;
+                        }
+                        pos -= 1;
+                    } else {
+                        if pos >= self.history.len() {
+                            break;
+                        }
+                        pos += 1;
+                    }
+                    let (s, w, b) = self.history[pos - 1];
+                    if self.goto(s, w, Some(b)) {
+                        self.hist_pos = pos;
+                        break;
+                    }
+                }
+            }
+            "pane.zoom" => {
+                if let Some(w) = self.window_mut() {
+                    w.zoomed = !w.zoomed;
+                }
+            }
+            "pane.close" => {
+                if let Some(b) = self.focused() {
+                    self.close_block(b);
+                }
+            }
+            "pane.close_others" => {
+                if let Some(f) = self.focused() {
+                    let mut ids = Vec::new();
+                    if let Some(w) = self.window() {
+                        w.root.leaves(&mut ids);
+                    }
+                    for id in ids.into_iter().filter(|i| *i != f) {
+                        self.close_block(id);
+                    }
+                }
+            }
+            "pane.balance" => {
+                if let Some(w) = self.window_mut() {
+                    w.root.balance();
+                }
+            }
+            n if n.starts_with("pane.resize.") => {
+                let Some(f) = self.focused() else { return };
+                let dir = Dir::parse(&n[12..]).unwrap_or(Dir::Right);
+                if let Some(w) = self.window_mut() {
+                    w.root.resize(f, dir, 0.05);
+                }
+            }
+            "pane.move_to_new_tab" => {
+                let Some(f) = self.focused() else { return };
+                let only = matches!(self.window().map(|w| &w.root), Some(Node::Leaf(_)));
+                if only {
+                    return;
+                }
+                if let Some(w) = self.window_mut() {
+                    w.root.remove(f);
+                    let mut ids = Vec::new();
+                    w.root.leaves(&mut ids);
+                    w.focused = ids[0];
+                    w.zoomed = false;
+                }
+                let nw = Window { id: self.alloc(), label: None, root: Node::Leaf(f), focused: f, zoomed: false, unread: false };
+                if let Some(s) = self.sessions.get_mut(self.current) {
+                    s.windows.insert(s.active + 1, nw);
+                    s.active += 1;
+                }
+            }
+            "pane.go_to_directory" => {
+                self.overlay = Overlay::Input { title: "Go to Directory".into(), text: short_path(&self.focused_cwd()) + "/", what: Input::GoToDirectory }
+            }
+            "pane.insert_path" => {
+                self.overlay = Overlay::Input { title: "Insert Path".into(), text: short_path(&self.focused_cwd()) + "/", what: Input::InsertPath }
+            }
+            "pane.copy_id" => {
+                if let Some(f) = self.focused() {
+                    ctx.copy_text(format!("{f}"));
+                    self.notice(ctx, "Copied block ID");
+                }
+            }
+            "pane.rename" => {
+                if let Some(f) = self.focused() {
+                    let t = self.block_title(f);
+                    self.overlay = Overlay::Input { title: "Rename Pane".into(), text: t, what: Input::RenamePane(f) };
+                }
+            }
+            "pane.paste" => {
+                let text = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok());
+                if let (Some(text), Some(t)) = (text, self.focused_term()) {
+                    t.paste(&text.replace("\r\n", "\n"));
+                }
+            }
+            "pane.copy" => {
+                let text = self.focused_term().and_then(|t| t.selected_text());
+                if let Some(text) = text {
+                    ctx.copy_text(text);
+                    self.notice(ctx, "Copied");
+                }
+            }
+            "pane.select_all" => {
+                if let Some(t) = self.focused_term() {
+                    t.select_all();
+                }
+            }
+            "client.scroll.page_up" | "client.scroll.page_down" | "client.scroll.top" | "client.scroll.bottom" => {
+                if let Some(t) = self.focused_term() {
+                    let page = t.size.0 as isize - 1;
+                    t.scroll(match name {
+                        "client.scroll.page_up" => ScrollViewport::Delta(-page),
+                        "client.scroll.page_down" => ScrollViewport::Delta(page),
+                        "client.scroll.top" => ScrollViewport::Top,
+                        _ => ScrollViewport::Bottom,
+                    });
+                }
+            }
+            "com.superlogical.terminal.clear" => {
+                if let Some(t) = self.focused_term() {
+                    t.clear_screen();
+                }
+            }
+            "client.find.open" => {
+                let q = self.find.as_ref().map(|f| f.query.clone()).unwrap_or_default();
+                self.find = Some(Find { query: q, result: (None, 0), focus: true });
+            }
+            "client.find.next" | "client.find.previous" => {
+                let fwd = name.ends_with("next");
+                if let Some(q) = self.find.as_ref().map(|f| f.query.clone()) {
+                    let r = self.focused_term().map(|t| t.find(&q, Some(fwd))).unwrap_or((None, 0));
+                    if let Some(f) = self.find.as_mut() {
+                        f.result = r;
+                    }
+                }
+            }
+            "client.font.increase" => self.settings.font_size = (self.settings.font_size + 1.0).clamp(FONT_MIN, FONT_MAX),
+            "client.font.decrease" => self.settings.font_size = (self.settings.font_size - 1.0).clamp(FONT_MIN, FONT_MAX),
+            "client.font.reset" => self.settings.font_size = DEFAULT_FONT,
+            "client.sidebar.toggle" => self.settings.sidebar = !self.settings.sidebar,
+            "client.sidebar.activity.toggle" => self.settings.activity = !self.settings.activity,
+            "client.sidebar.activity.by_session" => {
+                self.settings.activity = true;
+                self.settings.activity_by_priority = false;
+            }
+            "client.sidebar.activity.by_priority" => {
+                self.settings.activity = true;
+                self.settings.activity_by_priority = true;
+            }
+            "client.sidebar.filter.focus" => {
+                self.settings.sidebar = true;
+                self.focus_filter = true;
+            }
+            "client.tab_style.toggle" => self.settings.tabs_on_top = !self.settings.tabs_on_top,
+            "client.theme.change" => {
+                let cur = self.theme().id.clone();
+                let sel = self.themes.iter().position(|t| t.id == cur).unwrap_or(0);
+                self.overlay = Overlay::Themes { query: String::new(), sel, before: cur };
+            }
+            "client.appearance.switch_mode" => {
+                self.settings.appearance = match self.settings.appearance {
+                    Appearance::Dark => Appearance::Light,
+                    Appearance::Light => Appearance::Dark,
+                };
+                self.apply_theme();
+            }
+            _ => self.notice(ctx, format!("{name} isn't available on Linux yet")),
+        }
+        let _ = now;
+    }
+
+    fn apply_theme(&mut self) {
+        let th = self.theme().clone();
+        for t in self.terms.values_mut() {
+            t.set_theme(&th);
+        }
+    }
+
+    fn finish_input(&mut self, what: Input, text: String) {
+        let text = text.trim().to_string();
+        match what {
+            Input::RenameSession(id) if self.sessions.iter().any(|s| s.id == id && s.rex.is_some()) => {
+                let link = self.sessions.iter().find(|s| s.id == id).and_then(|s| s.rex.clone()).unwrap();
+                self.rex_request(&link.server, "session.set_label", serde_json::json!({"session_id": link.session_id, "label": text}), Req::Other("rename"));
+            }
+            Input::RenameTab(id) if self.sessions.iter().any(|s| s.rex.is_some() && s.windows.iter().any(|w| w.id == id)) => {
+                let link = self.sessions.iter().find(|s| s.windows.iter().any(|w| w.id == id)).and_then(|s| s.rex.clone()).unwrap();
+                let wid = self.server_id_of(id);
+                self.rex_request(&link.server, "session.set_window_label", serde_json::json!({"session_id": link.session_id, "window_id": wid, "label": text}), Req::Other("rename"));
+            }
+            Input::RenameSession(id) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+                    if !text.is_empty() {
+                        s.name = text;
+                    }
+                }
+            }
+            Input::RenameTab(id) => {
+                for s in &mut self.sessions {
+                    if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
+                        w.label = (!text.is_empty()).then_some(text.clone());
+                    }
+                }
+            }
+            Input::RenamePane(id) => {
+                if let Some(t) = self.terms.get_mut(&id) {
+                    t.label = (!text.is_empty()).then_some(text);
+                }
+            }
+            Input::AddHost => {
+                if ssh::parse(&text).is_some() {
+                    let h = Host { name: ssh::display_name(&text), address: text };
+                    if !self.settings.hosts.contains(&h) {
+                        self.settings.hosts.push(h.clone());
+                    }
+                    self.open_host(h);
+                }
+            }
+            Input::GoToDirectory | Input::InsertPath => {
+                let path = match text.strip_prefix('~') {
+                    Some(r) => term::home() + r,
+                    None => text,
+                };
+                let quoted = format!("'{}'", path.trim_end_matches('/').replace('\'', "'\\''"));
+                let go = matches!(what, Input::GoToDirectory);
+                if let Some(t) = self.focused_term() {
+                    if go {
+                        // Clear the line (ctrl+e, ctrl+u), then cd.
+                        t.write(format!("\x05\x15cd {quoted}\r").as_bytes());
+                    } else {
+                        t.write(format!("{quoted} ").as_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- persistence ----------
+
+    fn save(&mut self) {
+        if !self.persist {
+            return;
+        }
+        let dir = state_dir();
+        let snaps = dir.join("snapshots");
+        if std::fs::create_dir_all(&snaps).is_err() {
+            return;
+        }
+        let _ = std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let mut blocks = Vec::new();
+        let mut keep = std::collections::HashSet::new();
+        for (id, t) in &self.terms {
+            let file = format!("{id}.snap");
+            let snapshot = t.snapshot().and_then(|b| write_private(&snaps.join(&file), &b).ok()).map(|_| file.clone());
+            keep.insert(file);
+            blocks.push(BlockSave { id: *id, cwd: t.cwd(), label: t.label.clone(), resume: t.resume.clone(), snapshot });
+        }
+        for (id, p) in &self.pending {
+            blocks.push(BlockSave { id: *id, cwd: p.cwd.clone(), label: p.label.clone(), resume: p.resume.clone(), snapshot: None });
+        }
+        // Sessions of Rex servers live on their servers.
+        let own: Vec<Session> = self.sessions.iter().filter(|s| s.rex.is_none()).cloned().collect();
+        let current = self.sessions.get(self.current).and_then(|c| own.iter().position(|s| s.id == c.id)).unwrap_or(0);
+        if own.is_empty() {
+            return;
+        }
+        let st = SavedState { version: 1, sessions: own, current, next_id: self.next_id, blocks, settings: self.settings.clone() };
+        if let Ok(json) = serde_json::to_vec_pretty(&st) {
+            let _ = write_private(&dir.join("state.json"), &json);
+        }
+        if let Ok(rd) = std::fs::read_dir(&snaps) {
+            for e in rd.flatten() {
+                if !keep.contains(&e.file_name().to_string_lossy().to_string()) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
+    fn load(&mut self) -> bool {
+        let dir = state_dir();
+        let Ok(bytes) = std::fs::read(dir.join("state.json")) else { return false };
+        let Ok(st) = serde_json::from_slice::<SavedState>(&bytes) else { return false };
+        if st.sessions.is_empty() {
+            return false;
+        }
+        self.settings = st.settings;
+        // Same clamps the original applies when it reads its settings (0x100a525fe, 0x100a4ee18).
+        self.settings.font_size = if self.settings.font_size.is_finite() { self.settings.font_size.clamp(FONT_MIN, FONT_MAX) } else { DEFAULT_FONT };
+        self.settings.inactive_opacity = if self.settings.inactive_opacity.is_finite() { self.settings.inactive_opacity.clamp(0.1, 1.0) } else { INACTIVE_OPACITY };
+        self.next_id = st.next_id;
+        let blocks: HashMap<BlockId, BlockSave> = st.blocks.into_iter().map(|b| (b.id, b)).collect();
+        for s in &st.sessions {
+            for w in &s.windows {
+                let mut ids = Vec::new();
+                w.root.leaves(&mut ids);
+                for id in ids {
+                    let b = blocks.get(&id);
+                    let snapshot = b.and_then(|b| b.snapshot.as_ref()).and_then(|f| std::fs::read(dir.join("snapshots").join(f)).ok());
+                    // Spec: a command whose reported cwd is gone is not resumed.
+                    let resume = b.and_then(|b| b.resume.clone()).filter(|r| r.cwd.as_ref().is_none_or(|c| std::path::Path::new(c).is_dir()));
+                    let cwd = resume.as_ref().and_then(|r| r.cwd.clone()).or_else(|| b.map(|b| b.cwd.clone())).unwrap_or_else(term::home);
+                    self.pending.insert(id, Pending { cwd, label: b.and_then(|b| b.label.clone()), snapshot, resume, typed: None });
+                }
+            }
+        }
+        self.sessions = st.sessions;
+        self.current = st.current.min(self.sessions.len() - 1);
+        true
+    }
+
+    /// The picture taken with --screenshot: two sessions, split panes, programs reporting status.
+    fn demo(&mut self) {
+        let home = term::home();
+        self.new_session(Some("rex-linux".into()));
+        let f = self.focused().unwrap();
+        let nb = self.new_block(home.clone());
+        if let Some(w) = self.window_mut() {
+            w.root.split(f, nb, Dir::Right);
+            w.label = Some("editor".into());
+        }
+        let report = |state: &str, app: &str, msg: &str, extra: &str| {
+            use base64::Engine;
+            let m = base64::engine::general_purpose::STANDARD.encode(msg);
+            format!(" clear; echo '{msg}'; printf '\\033]7501;state={state}:app={app}:msg={m}{extra}\\033\\\\'; sleep 600\r")
+        };
+        if let Some(p) = self.pending.get_mut(&f) {
+            p.typed = Some(" clear; ls -la --color=always ~ | head -n 30\r".into());
+        }
+        if let Some(p) = self.pending.get_mut(&nb) {
+            p.label = Some("build".into());
+            p.typed = Some(report("working", "cargo", "Compiling 214 crates", ":progress=62"));
+        }
+        // second tab: waiting on the person
+        let w = self.new_window(home.clone());
+        let b = w.focused;
+        self.pending.get_mut(&b).unwrap().typed = Some(report("blocked", "deploy", "Approve deploy to production?", ":kind=permission"));
+        let mut w = w;
+        w.label = Some("deploy".into());
+        self.sessions[0].windows.push(w);
+        let w = self.new_window(home.clone());
+        let b = w.focused;
+        self.pending.get_mut(&b).unwrap().typed = Some(report("working", "tests", "Running test suite", ""));
+        let mut w = w;
+        w.label = Some("tests".into());
+        self.sessions[0].windows.push(w);
+        // another session with finished work
+        self.new_session(Some("notes".into()));
+        let b = self.focused().unwrap();
+        self.pending.get_mut(&b).unwrap().typed = Some(report("done", "backup", "Photos synced", ""));
+        self.window_mut().unwrap().label = Some("backup".into());
+        self.new_session(Some("homelab".into()));
+        let b = self.focused().unwrap();
+        self.pending.get_mut(&b).unwrap().typed = Some(report("error", "rsync", "rsync failed", ""));
+        self.window_mut().unwrap().label = Some("sync".into());
+        self.current = 0;
+        self.sessions[0].active = 0;
+        self.settings.activity = true;
+    }
+
+    // ---------- input ----------
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        let events = ctx.input(|i| i.events.clone());
+        let typing_in_field = ctx.memory(|m| m.focused().is_some());
+        let overlay_open = !matches!(self.overlay, Overlay::None);
+        let mut skip_text = false;
+        for ev in events {
+            match ev {
+                egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
+                    let k = physical_key.unwrap_or(key);
+                    let chord = Chord { ctrl: modifiers.ctrl, shift: modifiers.shift, alt: modifiers.alt, key: k };
+                    // Match the physical key first, then what the layout types (e.g. Plus for Shift+=).
+                    let found = self.keymap.iter().find(|(c, _)| *c == chord).or_else(|| self.keymap.iter().find(|(c, _)| *c == Chord { key, ..chord }));
+                    if let Some((_, action)) = found {
+                        let action = *action;
+                        // Palette, find and settings shortcuts work from text fields too.
+                        if !typing_in_field || (matches!(action, "client.palette.toggle" | "client.find.next" | "client.find.previous" | "session.switch") || action.starts_with("client.font.")) {
+                            self.run(ctx, action);
+                            skip_text = true;
+                            continue;
+                        }
+                    }
+                    if overlay_open || typing_in_field || self.settings_open && ctx.egui_wants_keyboard_input() {
+                        continue;
+                    }
+                    if k == Key::Enter && !modifiers.any() {
+                        if let Some(f) = self.focused().filter(|f| self.terms.get(f).is_some_and(|t| t.remote && t.exited)) {
+                            let t = self.terms.remove(&f).unwrap();
+                            self.pending.insert(f, Pending { cwd: t.cwd(), label: t.label.clone(), snapshot: t.snapshot(), resume: None, typed: None });
+                            continue;
+                        }
+                    }
+                    let Some((gk, unshifted)) = term::map_key(k) else { continue };
+                    let printable = unshifted.is_some();
+                    if printable && !modifiers.ctrl && !modifiers.alt {
+                        continue; // the Text event carries it
+                    }
+                    let text = if printable && modifiers.alt && !modifiers.ctrl {
+                        unshifted.map(|c| if modifiers.shift { c.to_uppercase().to_string() } else { c.to_string() })
+                    } else {
+                        None
+                    };
+                    if let Some(f) = self.focused() {
+                        if let Some(t) = self.terms.get_mut(&f) {
+                            t.status.acknowledge();
+                            t.select(None, (0, 0));
+                            t.key(gk, term::mods(modifiers), text.as_deref(), unshifted);
+                        }
+                    }
+                    if printable {
+                        skip_text = true;
+                    }
+                }
+                egui::Event::Text(text) if !overlay_open && !typing_in_field => {
+                    if skip_text {
+                        skip_text = false;
+                        continue;
+                    }
+                    if let Some(t) = self.focused_term() {
+                        t.status.acknowledge();
+                        t.write(text.as_bytes());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ---------- drawing ----------
+
+    fn style_ui(&self, ctx: &egui::Context) {
+        let th = self.theme();
+        let mut v = if th.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+        v.panel_fill = th.chrome();
+        v.window_fill = th.raised();
+        v.extreme_bg_color = th.bg;
+        v.override_text_color = Some(th.fg);
+        v.selection.bg_fill = mix(th.bg, th.accent(), 0.35);
+        v.widgets.hovered.weak_bg_fill = th.raised();
+        v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        v.window_stroke = Stroke::new(1.0, th.line());
+        ctx.set_visuals(v);
+    }
+
+    fn status_icon(&self, p: &egui::Painter, c: Pos2, r: f32, rec: &Record, time: f64) {
+        let th = self.theme();
+        match rec.state {
+            State::Working => {
+                let col = th.accent();
+                p.circle_stroke(c, r, Stroke::new(1.5, mix(th.chrome(), col, 0.25)));
+                let (start, sweep) = match rec.progress {
+                    Some(pr) => (-std::f32::consts::FRAC_PI_2, pr as f32 / 100.0 * std::f32::consts::TAU),
+                    None => ((time as f32) * 5.0, 1.8),
+                };
+                let pts: Vec<Pos2> = (0..=16).map(|i| {
+                    let a = start + sweep * i as f32 / 16.0;
+                    c + vec2(a.cos(), a.sin()) * r
+                }).collect();
+                p.add(egui::Shape::line(pts, Stroke::new(1.8, col)));
+            }
+            State::Blocked => {
+                p.circle_filled(c, r, th.ansi[3]);
+                let glyph = if rec.kind == Some(Kind::Question) { "?" } else { "!" };
+                p.text(c, Align2::CENTER_CENTER, glyph, FontId::proportional(r * 1.6), th.bg);
+            }
+            State::Done => {
+                p.circle_filled(c, r, th.ansi[2]);
+                let s = Stroke::new(1.6, th.bg);
+                p.line_segment([c + vec2(-r * 0.45, 0.0), c + vec2(-r * 0.1, r * 0.4)], s);
+                p.line_segment([c + vec2(-r * 0.1, r * 0.4), c + vec2(r * 0.5, -r * 0.4)], s);
+            }
+            State::Error => {
+                p.circle_filled(c, r, th.ansi[1]);
+                let s = Stroke::new(1.6, th.bg);
+                let d = r * 0.4;
+                p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], s);
+                p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], s);
+            }
+            State::Idle => {
+                p.circle_stroke(c, r * 0.6, Stroke::new(1.2, th.muted()));
+            }
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let th = self.theme().clone();
+        let time = ctx.input(|i| i.time);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("SESSIONS").size(11.0).color(th.muted()).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new("+").frame(false)).on_hover_text("New Session").clicked() {
+                    self.run(ctx, "session.new");
+                }
+            });
+        });
+        let fresp = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter tabs").desired_width(f32::INFINITY));
+        if self.focus_filter {
+            fresp.request_focus();
+            self.focus_filter = false;
+        }
+        if fresp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.filter.clear();
+            fresp.surrender_focus();
+        }
+        ui.add_space(4.0);
+        // The visible way in to remote hosts (also Ctrl+Alt+N and the palette).
+        let label = format!("Connect over SSH…   {}", chord_label(shortcut_of("session.new.on_host").unwrap_or("")));
+        if ui
+            .add_sized([ui.available_width(), 26.0], egui::Button::new(egui::RichText::new(label).size(12.5)).fill(mix(th.chrome(), th.fg, 0.06)).corner_radius(6.0))
+            .on_hover_text("Open a session on another computer with your ssh keys and config")
+            .clicked()
+        {
+            self.run(ctx, "session.new.on_host");
+        }
+        ui.add_space(4.0);
+        let mut action: Option<Box<dyn FnOnce(&mut RexApp)>> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (si, s) in self.sessions.iter().enumerate() {
+                let titles: Vec<(usize, String, Option<Record>, bool)> = s
+                    .windows
+                    .iter()
+                    .enumerate()
+                    .map(|(wi, w)| (wi, self.window_title(w), self.window_status(w), w.unread))
+                    .filter(|(_, t, _, _)| self.filter.is_empty() || fuzzy(t, &self.filter) || fuzzy(&s.name, &self.filter))
+                    .collect();
+                if titles.is_empty() {
+                    continue;
+                }
+                let is_cur = si == self.current;
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                let p = ui.painter();
+                if is_cur {
+                    p.rect_filled(rect, 6.0, mix(th.chrome(), th.fg, 0.07));
+                } else if resp.hovered() {
+                    p.rect_filled(rect, 6.0, mix(th.chrome(), th.fg, 0.04));
+                }
+                chevron(p, rect.left_center() + vec2(10.0, 0.0), !s.collapsed, th.muted());
+                let name_r = p.text(rect.left_center() + vec2(22.0, 0.0), Align2::LEFT_CENTER, &s.name, FontId::proportional(13.5), th.fg);
+                if let Some(r) = &s.rex {
+                    p.text(pos2(name_r.right() + 6.0, rect.center().y), Align2::LEFT_CENTER, format!("on {}", r.server), FontId::proportional(11.5), th.muted());
+                }
+                if let Some(h) = &s.host {
+                    if h.name != s.name {
+                        p.text(pos2(name_r.right() + 6.0, rect.center().y), Align2::LEFT_CENTER, format!("on {}", h.name), FontId::proportional(11.5), th.muted());
+                    }
+                }
+                // Sessions with finished or blocked work show an indicator.
+                let needs: Option<Record> = titles.iter().filter_map(|t| t.2.clone()).filter(|r| matches!(r.state, State::Blocked | State::Done | State::Error)).max_by_key(|r| r.state.priority());
+                if let Some(r) = needs {
+                    self.status_icon(p, rect.right_center() - vec2(12.0, 0.0), 5.0, &r, time);
+                }
+                if resp.clicked() {
+                    let sid = s.id;
+                    let collapse_hit = resp.interact_pointer_pos().is_some_and(|pp| pp.x < rect.left() + 18.0);
+                    action = Some(Box::new(move |a: &mut RexApp| {
+                        if let Some(i) = a.sessions.iter().position(|x| x.id == sid) {
+                            if collapse_hit {
+                                a.sessions[i].collapsed = !a.sessions[i].collapsed;
+                            } else {
+                                a.current = i;
+                                a.acknowledge_focused();
+                                a.remember();
+                            }
+                        }
+                    }));
+                }
+                if resp.double_clicked() {
+                    let (sid, name) = (s.id, s.name.clone());
+                    action = Some(Box::new(move |a: &mut RexApp| {
+                        a.overlay = Overlay::Input { title: "Rename Session".into(), text: name, what: Input::RenameSession(sid) };
+                    }));
+                }
+                let sid = s.id;
+                resp.context_menu(|ui| {
+                    if ui.button("Rename Session").clicked() {
+                        let name = s.name.clone();
+                        action = Some(Box::new(move |a: &mut RexApp| a.overlay = Overlay::Input { title: "Rename Session".into(), text: name, what: Input::RenameSession(sid) }));
+                    }
+                    if ui.button("Close Session").clicked() {
+                        action = Some(Box::new(move |a: &mut RexApp| {
+                            if let Some(i) = a.sessions.iter().position(|x| x.id == sid) {
+                                a.close_session(i);
+                            }
+                        }));
+                    }
+                });
+                if s.collapsed && self.filter.is_empty() {
+                    continue;
+                }
+                for (wi, title, st, unread) in titles {
+                    let active = is_cur && wi == s.active;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                    let p = ui.painter();
+                    if active {
+                        p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 6.0, mix(th.chrome(), th.accent(), 0.18));
+                    } else if resp.hovered() {
+                        p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 6.0, mix(th.chrome(), th.fg, 0.05));
+                    }
+                    let icon_c = rect.left_center() + vec2(30.0, 0.0);
+                    match &st {
+                        Some(r) if !active || r.state != State::Idle => self.status_icon(p, icon_c, 5.0, r, time),
+                        _ => {
+                            p.text(icon_c, Align2::CENTER_CENTER, "›", FontId::monospace(12.0), th.muted());
+                        }
+                    }
+                    let col = if active { th.fg } else { mix(th.chrome(), th.fg, 0.78) };
+                    let galley_w = rect.width() - 60.0;
+                    let mut t = title.clone();
+                    while t.chars().count() > 3 && t.chars().count() as f32 * 7.0 > galley_w {
+                        t.pop();
+                    }
+                    if t.len() < title.len() {
+                        t.push('…');
+                    }
+                    p.text(rect.left_center() + vec2(42.0, 0.0), Align2::LEFT_CENTER, t, FontId::proportional(13.0), col);
+                    if unread {
+                        p.circle_filled(rect.right_center() - vec2(12.0, 0.0), 3.5, th.accent());
+                    }
+                    if resp.clicked() {
+                        let (sid, wid) = (s.id, s.windows[wi].id);
+                        action = Some(Box::new(move |a: &mut RexApp| {
+                            a.goto(sid, wid, None);
+                            a.remember();
+                        }));
+                    }
+                }
+                ui.add_space(4.0);
+            }
+        });
+        if let Some(f) = action {
+            f(self);
+        }
+    }
+
+    fn activity(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let th = self.theme().clone();
+        let time = ctx.input(|i| i.time);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("ACTIVITY").size(11.0).color(th.muted()).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let lbl = if self.settings.activity_by_priority { "By priority" } else { "By session" };
+                if ui.add(egui::Button::new(egui::RichText::new(lbl).size(11.0)).frame(false)).clicked() {
+                    self.settings.activity_by_priority = !self.settings.activity_by_priority;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        // (session idx, session, window, block, record id, record)
+        let mut items = Vec::new();
+        for (si, s) in self.sessions.iter().enumerate() {
+            for w in &s.windows {
+                let mut ids = Vec::new();
+                w.root.leaves(&mut ids);
+                for id in ids {
+                    if let Some(t) = self.terms.get(&id) {
+                        for (rid, r) in &t.status.map {
+                            if r.state == State::Idle && !self.settings.idle_in_activity {
+                                continue;
+                            }
+                            let app = t.status.app_of(rid).unwrap_or_default();
+                            items.push((si, s.id, w.id, id, s.name.clone(), self.window_title(w), app, r.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if self.settings.activity_by_priority {
+            items.sort_by_key(|i| (std::cmp::Reverse(i.7.state.priority()), std::cmp::Reverse(i.7.seq)));
+        }
+        let mut go = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if items.is_empty() {
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new("Nothing running. Programs that report their status show up here.").size(12.0).color(th.muted()));
+            }
+            let mut last_session = None;
+            for (si, sid, wid, bid, sname, wtitle, app, rec) in items {
+                if !self.settings.activity_by_priority && last_session != Some(si) {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(&sname).size(11.5).color(th.muted()));
+                    last_session = Some(si);
+                }
+                let h = if rec.msg.is_some() { 46.0 } else { 30.0 };
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+                let p = ui.painter();
+                p.rect_filled(rect.shrink(1.0), 8.0, if resp.hovered() { mix(th.chrome(), th.fg, 0.08) } else { mix(th.chrome(), th.fg, 0.04) });
+                self.status_icon(p, pos2(rect.left() + 16.0, rect.top() + 15.0), 6.0, &rec, time);
+                let head = match (&rec.title, app.is_empty()) {
+                    (Some(t), _) => t.clone(),
+                    (None, false) => app.clone(),
+                    (None, true) => wtitle.clone(),
+                };
+                p.text(pos2(rect.left() + 30.0, rect.top() + 15.0), Align2::LEFT_CENTER, format!("{head} · {}", rec.state.label()), FontId::proportional(12.5), th.fg);
+                if let Some(m) = &rec.msg {
+                    let m: String = m.chars().filter(|c| !matches!(*c as u32, 0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069)).take(48).collect();
+                    p.text(pos2(rect.left() + 30.0, rect.top() + 32.0), Align2::LEFT_CENTER, m, FontId::proportional(11.5), th.muted());
+                }
+                // Say which terminal it came from (spec: a program can't pose as another).
+                resp.clone().on_hover_text(format!("{sname} › {wtitle}"));
+                if resp.clicked() {
+                    go = Some((sid, wid, bid));
+                }
+            }
+        });
+        if let Some((s, w, b)) = go {
+            self.goto(s, w, Some(b));
+            self.remember();
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let th = self.theme().clone();
+        let time = ctx.input(|i| i.time);
+        let Some(s) = self.session() else { return };
+        let mut act: Option<String> = None;
+        let mut pick = None;
+        let mut close = None;
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if self.settings.tabs_on_top {
+                for (wi, w) in s.windows.iter().enumerate() {
+                    let active = wi == s.active;
+                    let title = self.window_title(w);
+                    let width = (title.chars().count() as f32 * 7.2 + 56.0).clamp(90.0, 220.0);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+                    let p = ui.painter();
+                    if active {
+                        p.rect_filled(rect, 7.0, th.bg);
+                        p.rect_stroke(rect, 7.0, Stroke::new(1.0, th.line()), StrokeKind::Inside);
+                    } else if resp.hovered() {
+                        p.rect_filled(rect, 7.0, mix(th.chrome(), th.fg, 0.05));
+                    }
+                    let st = self.window_status(w);
+                    // Unfocused tabs show the program's status.
+                    match (&st, active) {
+                        (Some(r), false) if r.state != State::Idle => self.status_icon(p, rect.left_center() + vec2(14.0, 0.0), 5.0, r, time),
+                        _ => {
+                            p.text(rect.left_center() + vec2(14.0, 0.0), Align2::CENTER_CENTER, format!("{}", wi + 1), FontId::monospace(10.5), th.muted());
+                        }
+                    }
+                    let mut t = title.clone();
+                    let maxc = ((width - 52.0) / 7.2) as usize;
+                    if t.chars().count() > maxc {
+                        t = t.chars().take(maxc.saturating_sub(1)).collect::<String>() + "…";
+                    }
+                    p.text(rect.left_center() + vec2(26.0, 0.0), Align2::LEFT_CENTER, t, FontId::proportional(13.0), if active { th.fg } else { th.muted() });
+                    if w.unread {
+                        p.circle_filled(rect.right_center() - vec2(12.0, 0.0), 3.0, th.accent());
+                    }
+                    let xr = Rect::from_center_size(rect.right_center() - vec2(12.0, 0.0), vec2(16.0, 16.0));
+                    if resp.hovered() {
+                        p.text(xr.center(), Align2::CENTER_CENTER, "×", FontId::proportional(14.0), th.muted());
+                    }
+                    if resp.clicked() {
+                        if resp.interact_pointer_pos().is_some_and(|pp| xr.contains(pp)) {
+                            close = Some(wi);
+                        } else {
+                            pick = Some(wi);
+                        }
+                    }
+                    if resp.double_clicked() {
+                        act = Some("client.tab.rename".into());
+                    }
+                }
+                if ui.add(egui::Button::new(egui::RichText::new("+").size(16.0)).frame(false)).on_hover_text("New Tab").clicked() {
+                    act = Some("client.tab.new".into());
+                }
+            } else {
+                ui.label(egui::RichText::new(&s.name).strong());
+                if let Some(w) = s.windows.get(s.active) {
+                    ui.label(egui::RichText::new(format!("›  {}", self.window_title(w))).color(th.muted()));
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new(egui::RichText::new("Settings").size(12.0)).frame(false)).on_hover_text("Settings (Ctrl+,): font, size, theme").clicked() {
+                    act = Some("client.settings".into());
+                }
+                if ui.add(egui::Button::new(egui::RichText::new("Shortcuts").size(12.0)).frame(false)).on_hover_text("Keyboard shortcuts (F1)").clicked() {
+                    act = Some("client.key_hints.show".into());
+                }
+                if ui.add(egui::Button::new(egui::RichText::new("Activity").size(12.0)).selected(self.settings.activity).frame(false)).clicked() {
+                    act = Some("client.sidebar.activity.toggle".into());
+                }
+                let label = format!("Search actions   {}", chord_label(shortcut_of("client.palette.toggle").unwrap_or("")));
+                if ui.add(egui::Button::new(egui::RichText::new(label).size(12.0).color(th.muted())).fill(mix(th.chrome(), th.fg, 0.05)).corner_radius(6.0)).clicked() {
+                    act = Some("client.palette.toggle".into());
+                }
+            });
+        });
+        if let Some(wi) = pick {
+            if let Some(s) = self.sessions.get_mut(self.current) {
+                s.active = wi;
+                s.windows[wi].unread = false;
+            }
+            self.acknowledge_focused();
+            self.remember();
+        }
+        if let Some(wi) = close {
+            let c = self.current;
+            self.close_window(c, wi);
+        }
+        if let Some(a) = act {
+            self.run(ctx, &a);
+        }
+    }
+
+    fn panes(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let th = self.theme().clone();
+        let time = ctx.input(|i| i.time);
+        let area = ui.max_rect();
+        let mut menu: Option<(BlockId, &'static str)> = None;
+        let font = FontId::monospace(self.settings.font_size);
+        let (cw, ch) = ctx.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+        self.cell = vec2(cw, ch);
+        let Some(win) = self.window().cloned() else { return };
+        let mut rects = Vec::new();
+        let full = layout::Rect { x: area.left() + GAP, y: area.top() + GAP, w: area.width() - 2.0 * GAP, h: area.height() - 2.0 * GAP };
+        if win.zoomed {
+            rects.push((win.focused, full));
+        } else {
+            win.root.rects(full, GAP, &mut rects);
+        }
+        self.rects = rects.clone();
+        let multi = rects.len() > 1;
+
+        // Divider drags.
+        if !win.zoomed {
+            let mut divs = Vec::new();
+            win.root.dividers(full, GAP, Vec::new(), &mut divs);
+            for (i, (path, d, horiz, parent)) in divs.into_iter().enumerate() {
+                let r = Rect::from_min_size(pos2(d.x, d.y), vec2(d.w, d.h)).expand2(if horiz { vec2(2.0, 0.0) } else { vec2(0.0, 2.0) });
+                let resp = ui.interact(r, ui.id().with(("div", i)), Sense::drag());
+                if resp.hovered() || resp.dragged() {
+                    ctx.set_cursor_icon(if horiz { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+                }
+                if resp.dragged() {
+                    if let Some(pp) = resp.interact_pointer_pos() {
+                        let v = if horiz { (pp.x - parent.x) / parent.w } else { (pp.y - parent.y) / parent.h };
+                        if let Some(w) = self.window_mut() {
+                            w.root.set_ratio(&path, v);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (id, r) in rects {
+            let rect = Rect::from_min_size(pos2(r.x, r.y), vec2(r.w, r.h));
+            let focused = id == win.focused;
+            let p = ui.painter_at(rect);
+            p.rect_filled(rect, 8.0, th.bg);
+            let mut body = rect;
+            if multi {
+                let hr = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_H));
+                body.min.y += HEADER_H;
+                let title = self.block_title(id);
+                let cwd = self.terms.get(&id).map(|t| short_path(&t.cwd())).unwrap_or_default();
+                let col = if focused { th.fg } else { th.muted() };
+                let mut x = hr.left() + 10.0;
+                if let Some(rec) = self.terms.get(&id).and_then(|t| t.status.headline().map(|(_, r)| r.clone())) {
+                    self.status_icon(&p, pos2(x + 4.0, hr.center().y), 4.5, &rec, time);
+                    x += 14.0;
+                }
+                p.text(pos2(x, hr.center().y), Align2::LEFT_CENTER, &title, FontId::proportional(12.0), col);
+                p.text(hr.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, cwd, FontId::proportional(11.0), th.muted());
+                p.line_segment([pos2(hr.left() + 8.0, hr.bottom()), pos2(hr.right() - 8.0, hr.bottom())], Stroke::new(1.0, th.line()));
+            }
+            let inner = body.shrink(PAD);
+            let cols = ((inner.width() / cw).floor() as u16).max(2);
+            let rows = ((inner.height() / ch).floor() as u16).max(2);
+            self.last_term_size = (rows, cols);
+
+            if let Err(e) = self.spawn_pending(ctx, id, rows, cols) {
+                p.text(inner.center(), Align2::CENTER_CENTER, format!("Couldn't start the shell: {e}"), FontId::proportional(13.0), th.ansi[1]);
+                continue;
+            }
+            if let (Some(link), Some(bid)) = (self.session().and_then(|s| s.rex.clone()), self.server_id_of(id)) {
+                if self.terms.contains_key(&id) && self.owned.insert(bid.clone()) {
+                    // The block follows its owner's size and colours (server docs, session.own_block).
+                    self.rex_request(&link.server, "session.own_block", serde_json::json!({"session_id": link.session_id, "block_ids": [bid], "mode": "take"}), Req::Other("own"));
+                }
+            }
+            let Some(t) = self.terms.get_mut(&id) else {
+                if self.session().is_some_and(|s| s.rex.is_some()) {
+                    p.text(inner.center(), Align2::CENTER_CENTER, "Connecting…", FontId::proportional(13.0), th.muted());
+                }
+                continue;
+            };
+            t.resize(rows, cols, cw as u32, ch as u32);
+
+            // Mouse: focus, selection, scrolling.
+            let resp = ui.interact(rect, ui.id().with(("pane", id)), Sense::click_and_drag());
+            let cell_at = |pp: Pos2| -> (u16, u32) {
+                let x = ((pp.x - inner.left()) / cw).floor().clamp(0.0, cols as f32 - 1.0) as u16;
+                let y = ((pp.y - inner.top()) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u32;
+                (x, y)
+            };
+            if resp.drag_started() {
+                if let Some(pp) = resp.interact_pointer_pos() {
+                    self.drag_anchor = Some((id, cell_at(pp)));
+                }
+            }
+            if resp.dragged() {
+                if let (Some((aid, a)), Some(pp)) = (self.drag_anchor, resp.interact_pointer_pos()) {
+                    if aid == id {
+                        t.select(Some(a), cell_at(pp));
+                    }
+                }
+            }
+            if resp.drag_stopped() && self.settings.copy_on_select {
+                if let Some(text) = t.selected_text() {
+                    ctx.copy_text(text);
+                }
+            }
+            if resp.clicked() {
+                t.select(None, (0, 0));
+            }
+            if resp.middle_clicked() {
+                if let Some(text) = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()) {
+                    t.paste(&text);
+                }
+            }
+            if resp.hovered() {
+                let dy = ui.input(|i| i.smooth_scroll_delta.y);
+                if dy != 0.0 {
+                    self.scroll_acc += dy / ch;
+                    let lines = self.scroll_acc.trunc() as isize;
+                    if lines != 0 {
+                        self.scroll_acc -= lines as f32;
+                        let (cx, cy) = resp.hover_pos().map(cell_at).unwrap_or((0, 0));
+                        t.wheel(lines, cx, cy as u16);
+                    }
+                }
+            }
+            let clicked_here = resp.clicked() || resp.drag_started();
+            // Right-click menu: the everyday pane and tab actions, with their shortcuts.
+            resp.context_menu(|ui| {
+                for (a, t) in [
+                    ("pane.split.right", "Split Right"),
+                    ("pane.split.down", "Split Down"),
+                    ("client.tab.new", "New Tab"),
+                    ("", ""),
+                    ("pane.copy", "Copy"),
+                    ("pane.paste", "Paste"),
+                    ("", ""),
+                    ("pane.zoom", "Zoom Pane"),
+                    ("pane.close", "Close Pane"),
+                ] {
+                    if a.is_empty() {
+                        ui.separator();
+                        continue;
+                    }
+                    let k = shortcut_of(a).map(chord_label).unwrap_or_default();
+                    if ui.add(egui::Button::new(t).shortcut_text(k)).clicked() {
+                        menu = Some((id, a));
+                        ui.close();
+                    }
+                }
+            });
+
+            // Paint the grid.
+            let fv = t.frame();
+            let bgc = c32(fv.bg);
+            p.rect_filled(body.shrink(1.0), 6.0, bgc);
+            for (y, row) in fv.rows.iter().enumerate() {
+                let top = inner.top() + y as f32 * ch;
+                if top + ch > inner.bottom() + 0.5 {
+                    break;
+                }
+                // backgrounds
+                let mut x = 0;
+                while x < row.len() {
+                    if let Some(bg) = row[x].bg {
+                        let start = x;
+                        while x < row.len() && row[x].bg.map(|b| (b.r, b.g, b.b)) == Some((bg.r, bg.g, bg.b)) {
+                            x += 1;
+                        }
+                        p.rect_filled(Rect::from_min_size(pos2(inner.left() + start as f32 * cw, top), vec2((x - start) as f32 * cw, ch)), 0.0, c32(bg));
+                    } else {
+                        x += 1;
+                    }
+                }
+                // text, in runs of one colour; non-ASCII cells are placed one by one
+                let mut x = 0;
+                while x < row.len() {
+                    let c = &row[x];
+                    if c.text.is_empty() || c.text == " " {
+                        x += 1;
+                        continue;
+                    }
+                    let start = x;
+                    let mut run = String::new();
+                    if c.text.is_ascii() {
+                        while x < row.len() && row[x].text.is_ascii() && row[x].fg == c.fg && row[x].bold == c.bold && row[x].underline == c.underline {
+                            run.push_str(if row[x].text.is_empty() { " " } else { &row[x].text });
+                            x += 1;
+                        }
+                    } else {
+                        run = c.text.clone();
+                        x += 1;
+                    }
+                    let pos = pos2(inner.left() + start as f32 * cw, top);
+                    let col = c32(c.fg);
+                    let run_trim = run.trim_end().to_string();
+                    p.text(pos, Align2::LEFT_TOP, &run_trim, font.clone(), col);
+                    if c.bold {
+                        p.text(pos + vec2(0.6, 0.0), Align2::LEFT_TOP, &run_trim, font.clone(), col);
+                    }
+                    if c.underline || c.strike {
+                        let yy = if c.strike { top + ch * 0.55 } else { top + ch - 1.5 };
+                        p.line_segment([pos2(pos.x, yy), pos2(pos.x + run_trim.chars().count() as f32 * cw, yy)], Stroke::new(1.0, col));
+                    }
+                }
+            }
+            if let Some((cx, cy, block)) = fv.cursor {
+                let cr = Rect::from_min_size(pos2(inner.left() + cx as f32 * cw, inner.top() + cy as f32 * ch), vec2(cw, ch));
+                let ccol = fv.cursor_color.map(c32).unwrap_or(th.cursor);
+                if focused && ctx.input(|i| i.focused) || self.shot.is_some() && focused {
+                    if block {
+                        p.rect_filled(cr, 1.0, ccol);
+                        if let Some(cell) = fv.rows.get(cy as usize).and_then(|r| r.get(cx as usize)) {
+                            p.text(cr.min, Align2::LEFT_TOP, &cell.text, font.clone(), bgc);
+                        }
+                    } else {
+                        p.rect_filled(Rect::from_min_size(cr.min, vec2(2.0, ch)), 0.0, ccol);
+                    }
+                } else {
+                    p.rect_stroke(cr, 1.0, Stroke::new(1.0, ccol), StrokeKind::Inside);
+                }
+            }
+            if t.exited {
+                let msg = if t.remote { "Disconnected. Programs keep running there (with dtach). Press Enter to reconnect." } else { "Process exited" };
+                p.text(inner.center_bottom() - vec2(0.0, 10.0), Align2::CENTER_BOTTOM, msg, FontId::proportional(12.0), th.muted());
+            }
+            if multi {
+                if focused {
+                    p.rect_stroke(rect, 8.0, Stroke::new(1.5, mix(th.bg, th.accent(), 0.8)), StrokeKind::Inside);
+                } else {
+                    let a = ((1.0 - self.settings.inactive_opacity) * 255.0) as u8;
+                    p.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(th.bg.r(), th.bg.g(), th.bg.b(), a));
+                }
+            }
+            if clicked_here && !focused {
+                if let Some(w) = self.window_mut() {
+                    w.focused = id;
+                }
+                self.acknowledge_focused();
+                self.remember();
+            }
+        }
+        if let Some((id, a)) = menu {
+            if let Some(w) = self.window_mut() {
+                w.focused = id;
+            }
+            self.run(ctx, a);
+        }
+    }
+
+    fn spawn_pending(&mut self, ctx: &egui::Context, id: BlockId, rows: u16, cols: u16) -> std::io::Result<()> {
+        let Some(pend) = self.pending.remove(&id) else { return Ok(()) };
+        let th = self.theme().clone();
+        let mut t = Term::spawn(Spawn {
+            id,
+            cwd: &pend.cwd,
+            rows,
+            cols,
+            command: Some(self.settings.startup_command.as_str()),
+            ssh: match self.host_of(id) {
+                Some(h) => Some(ssh::argv(&h.address, Some(&pend.cwd), id).ok_or_else(|| std::io::Error::other(format!("“{}” isn't an SSH address", h.address)))?),
+                None => None,
+            },
+            hold: self.persist,
+            snapshot: pend.snapshot.as_deref(),
+            resume: pend.resume.as_ref(),
+            theme: &th,
+            ctx: ctx.clone(),
+        })?;
+        t.label = pend.label;
+        if t.reattached() {
+            t.nudge_redraw();
+        }
+        if let Some(typed) = pend.typed {
+            t.write(typed.as_bytes());
+        }
+        self.terms.insert(id, t);
+        Ok(())
+    }
+
+    fn overlay(&mut self, ctx: &egui::Context) {
+        let th = self.theme().clone();
+        let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+        let up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp));
+        let down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown));
+        let enter = ctx.input(|i| i.key_pressed(Key::Enter));
+        let overlay = std::mem::replace(&mut self.overlay, Overlay::None);
+        let screen = ctx.content_rect();
+        let width = 560.0_f32.min(screen.width() - 40.0);
+        let frame = egui::Frame::new().fill(th.raised()).stroke(Stroke::new(1.0, th.line())).corner_radius(12.0).inner_margin(10.0).shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(90) });
+        let area = egui::Area::new(egui::Id::new("overlay")).order(egui::Order::Foreground).fixed_pos(pos2(screen.center().x - width / 2.0, screen.top() + 70.0));
+        let mut next = None;
+        let mut run_action = None;
+        let mut input_done = None;
+        match overlay {
+            Overlay::None => return,
+            Overlay::Palette { mut query, mut sel } => {
+                let items: Vec<&(&str, &str, &str)> = ACTIONS.iter().filter(|(n, t, g)| query.is_empty() || fuzzy(&format!("{g} {t} {n}"), &query)).collect();
+                sel = sel.min(items.len().saturating_sub(1));
+                if up { sel = sel.saturating_sub(1) }
+                if down { sel = (sel + 1).min(items.len().saturating_sub(1)) }
+                let mut clicked = None;
+                area.show(ctx, |ui| {
+                    frame.show(ui, |ui| {
+                        ui.set_width(width - 20.0);
+                        let r = ui.add(egui::TextEdit::singleline(&mut query).hint_text("Type an action…").desired_width(f32::INFINITY).font(FontId::proportional(15.0)).frame(egui::Frame::NONE));
+                        r.request_focus();
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            for (i, (n, t, g)) in items.iter().enumerate() {
+                                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                                if i == sel {
+                                    ui.painter().rect_filled(rect, 6.0, mix(th.raised(), th.accent(), 0.22));
+                                    resp.scroll_to_me(None);
+                                }
+                                ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, *t, FontId::proportional(13.5), th.fg);
+                                let right = shortcut_of(n).map(chord_label).unwrap_or_else(|| g.to_string());
+                                ui.painter().text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, right, FontId::proportional(12.0), th.muted());
+                                if resp.clicked() {
+                                    clicked = Some(i);
+                                }
+                            }
+                        });
+                    });
+                });
+                if let Some(i) = clicked.or(enter.then_some(sel)) {
+                    if let Some(it) = items.get(i) {
+                        run_action = Some(it.0.to_string());
+                    }
+                } else if !esc {
+                    next = Some(Overlay::Palette { query, sel });
+                }
+            }
+            Overlay::Sessions { mut query, mut sel } => {
+                let items: Vec<(usize, String, Option<Record>, usize)> = self
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| query.is_empty() || fuzzy(&s.name, &query))
+                    .map(|(i, s)| (i, s.name.clone(), s.windows.iter().filter_map(|w| self.window_status(w)).filter(|r| r.state != State::Idle).max_by_key(|r| r.state.priority()), s.windows.len()))
+                    .collect();
+                sel = sel.min(items.len().saturating_sub(1));
+                if up { sel = sel.saturating_sub(1) }
+                if down { sel = (sel + 1).min(items.len().saturating_sub(1)) }
+                let mut clicked = None;
+                let time = ctx.input(|i| i.time);
+                area.show(ctx, |ui| {
+                    frame.show(ui, |ui| {
+                        ui.set_width(width - 20.0);
+                        ui.add(egui::TextEdit::singleline(&mut query).hint_text("Change session…").desired_width(f32::INFINITY).font(FontId::proportional(15.0)).frame(egui::Frame::NONE)).request_focus();
+                        ui.separator();
+                        for (k, (i, name, st, n)) in items.iter().enumerate() {
+                            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                            if k == sel {
+                                ui.painter().rect_filled(rect, 6.0, mix(th.raised(), th.accent(), 0.22));
+                            }
+                            if let Some(r) = st {
+                                self.status_icon(ui.painter(), rect.left_center() + vec2(14.0, 0.0), 5.0, r, time);
+                            }
+                            ui.painter().text(rect.left_center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.5), th.fg);
+                            let right = if *i == self.current { "current".to_string() } else { format!("{n} tab{}", if *n == 1 { "" } else { "s" }) };
+                            ui.painter().text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, right, FontId::proportional(12.0), th.muted());
+                            if resp.clicked() {
+                                clicked = Some(k);
+                            }
+                        }
+                        if items.is_empty() && !query.trim().is_empty() {
+                            ui.label(egui::RichText::new(format!("Enter creates “{}”", query.trim())).color(th.muted()));
+                        }
+                    });
+                });
+                if let Some(k) = clicked.or(enter.then_some(sel)) {
+                    match items.get(k) {
+                        Some((i, ..)) => {
+                            self.current = *i;
+                            self.acknowledge_focused();
+                            self.remember();
+                        }
+                        None if !query.trim().is_empty() => self.new_session(Some(query.trim().to_string())),
+                        None => {}
+                    }
+                } else if !esc {
+                    next = Some(Overlay::Sessions { query, sel });
+                }
+            }
+            Overlay::Themes { mut query, mut sel, before } => {
+                let dark = self.settings.appearance == Appearance::Dark;
+                let items: Vec<(String, String)> = self.themes.iter().filter(|t| t.dark == dark && (query.is_empty() || fuzzy(&t.name, &query))).map(|t| (t.id.clone(), t.name.clone())).collect();
+                if let Some(cur) = items.iter().position(|(id, _)| *id == self.theme().id) {
+                    if !up && !down && sel >= items.len() {
+                        sel = cur;
+                    }
+                }
+                sel = sel.min(items.len().saturating_sub(1));
+                if up { sel = sel.saturating_sub(1) }
+                if down { sel = (sel + 1).min(items.len().saturating_sub(1)) }
+                if let Some((id, _)) = items.get(sel) {
+                    // live preview
+                    let slot = if dark { &mut self.settings.theme_dark } else { &mut self.settings.theme_light };
+                    if slot != id {
+                        *slot = id.clone();
+                        self.apply_theme();
+                    }
+                }
+                let mut clicked = None;
+                area.show(ctx, |ui| {
+                    frame.show(ui, |ui| {
+                        ui.set_width(width - 20.0);
+                        ui.add(egui::TextEdit::singleline(&mut query).hint_text("Change theme…").desired_width(f32::INFINITY).font(FontId::proportional(15.0)).frame(egui::Frame::NONE)).request_focus();
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            for (k, (id, name)) in items.iter().enumerate() {
+                                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                                if k == sel {
+                                    ui.painter().rect_filled(rect, 6.0, mix(th.raised(), th.accent(), 0.22));
+                                    resp.scroll_to_me(None);
+                                }
+                                if let Some(t) = self.themes.iter().find(|t| &t.id == id) {
+                                    for (j, c) in [t.bg, t.ansi[1], t.ansi[2], t.ansi[4], t.cursor].iter().enumerate() {
+                                        ui.painter().circle_filled(rect.left_center() + vec2(12.0 + j as f32 * 9.0, 0.0), 4.5, *c);
+                                    }
+                                }
+                                ui.painter().text(rect.left_center() + vec2(62.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.5), th.fg);
+                                if resp.clicked() {
+                                    clicked = Some(k);
+                                }
+                            }
+                        });
+                    });
+                });
+                if let Some(k) = clicked {
+                    sel = k;
+                    if let Some((id, _)) = items.get(sel) {
+                        let slot = if dark { &mut self.settings.theme_dark } else { &mut self.settings.theme_light };
+                        *slot = id.clone();
+                        self.apply_theme();
+                    }
+                } else if esc {
+                    let slot = if dark { &mut self.settings.theme_dark } else { &mut self.settings.theme_light };
+                    *slot = before;
+                    self.apply_theme();
+                } else if !enter {
+                    next = Some(Overlay::Themes { query, sel, before });
+                }
+            }
+            Overlay::Hosts { mut query, mut sel, remove } => {
+                let items: Vec<Option<Host>> = self
+                    .host_choices(remove)
+                    .into_iter()
+                    .filter(|h| query.is_empty() || fuzzy(&h.as_ref().map(|h| format!("{} {}", h.name, h.address)).unwrap_or_else(|| "This computer".into()), &query))
+                    .collect();
+                sel = sel.min(items.len().saturating_sub(1));
+                if up { sel = sel.saturating_sub(1) }
+                if down { sel = (sel + 1).min(items.len().saturating_sub(1)) }
+                let mut clicked = None;
+                area.show(ctx, |ui| {
+                    frame.show(ui, |ui| {
+                        ui.set_width(width - 20.0);
+                        let hint = if remove { "Remove host…" } else { "New session on host… (or type ssh://user@host)" };
+                        ui.add(egui::TextEdit::singleline(&mut query).hint_text(hint).desired_width(f32::INFINITY).font(FontId::proportional(15.0)).frame(egui::Frame::NONE)).request_focus();
+                        ui.separator();
+                        for (k, h) in items.iter().enumerate() {
+                            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                            if k == sel {
+                                ui.painter().rect_filled(rect, 6.0, mix(th.raised(), th.accent(), 0.22));
+                            }
+                            let (name, addr) = h.as_ref().map(|h| (h.name.clone(), h.address.clone())).unwrap_or(("This computer".into(), "local".into()));
+                            ui.painter().text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.5), th.fg);
+                            ui.painter().text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, addr, FontId::proportional(12.0), th.muted());
+                            if resp.clicked() {
+                                clicked = Some(k);
+                            }
+                        }
+                        if !remove && ssh::parse(&query).is_some() && query.contains(['@', ':', '.']) {
+                            ui.label(egui::RichText::new(format!("Enter connects to {}", query.trim())).color(th.muted()));
+                        }
+                    });
+                });
+                let typed = (!remove && enter && ssh::parse(&query).is_some() && query.contains(['@', ':', '.']) && items.is_empty()).then(|| query.trim().to_string());
+                if let Some(addr) = typed {
+                    let h = Host { name: ssh::display_name(&addr), address: addr };
+                    self.settings.hosts.push(h.clone());
+                    self.open_host(h);
+                } else if let Some(k) = clicked.or(enter.then_some(sel)) {
+                    match (items.get(k).cloned(), remove) {
+                        (Some(Some(h)), true) => self.settings.hosts.retain(|x| *x != h),
+                        (Some(Some(h)), false) => self.open_host(h),
+                        (Some(None), false) => {
+                            self.new_session(None);
+                            self.remember();
+                        }
+                        _ => {}
+                    }
+                } else if !esc {
+                    next = Some(Overlay::Hosts { query, sel, remove });
+                }
+            }
+            Overlay::Input { title, mut text, what } => {
+                area.show(ctx, |ui| {
+                    frame.show(ui, |ui| {
+                        ui.set_width(width - 20.0);
+                        ui.label(egui::RichText::new(&title).size(12.0).color(th.muted()));
+                        ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY).font(FontId::proportional(15.0))).request_focus();
+                    });
+                });
+                if enter {
+                    input_done = Some((what, text));
+                } else if !esc {
+                    next = Some(Overlay::Input { title, text, what });
+                }
+            }
+        }
+        if let Some(n) = next {
+            self.overlay = n;
+        }
+        if let Some((what, text)) = input_done {
+            self.finish_input(what, text);
+        }
+        if let Some(a) = run_action {
+            self.run(ctx, &a);
+        }
+    }
+
+    /// Every action with its shortcut, grouped as in the palette.
+    fn shortcuts_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.shortcuts_open;
+        let mut run = None;
+        egui::Window::new("Keyboard Shortcuts").open(&mut open).default_size([460.0, 520.0]).collapsible(false).show(ctx, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.shortcut_filter).hint_text("Filter").desired_width(f32::INFINITY));
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let mut group = "";
+                for (name, title, g) in ACTIONS {
+                    let Some(k) = shortcut_of(name) else { continue };
+                    if !self.shortcut_filter.is_empty() && !fuzzy(&format!("{g} {title} {}", chord_label(k)), &self.shortcut_filter) {
+                        continue;
+                    }
+                    if group != *g {
+                        group = g;
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(*g).strong());
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Label::new(*title).sense(Sense::click())).on_hover_text("Run").clicked() {
+                            run = Some(name.to_string());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(egui::RichText::new(chord_label(k)).monospace());
+                        });
+                    });
+                }
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Every action, with or without a shortcut, is in the command palette (Ctrl+Shift+P).").weak());
+            });
+        });
+        self.shortcuts_open = open;
+        if let Some(a) = run {
+            self.run(ctx, &a);
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.settings_open;
+        let mut changed_theme = false;
+        egui::Window::new("Settings").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            egui::Grid::new("settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                ui.label("Color Scheme");
+                ui.horizontal(|ui| {
+                    changed_theme |= ui.radio_value(&mut self.settings.appearance, Appearance::Dark, "Dark").changed();
+                    changed_theme |= ui.radio_value(&mut self.settings.appearance, Appearance::Light, "Light").changed();
+                });
+                ui.end_row();
+                for dark in [true, false] {
+                    ui.label(if dark { "Dark Theme" } else { "Light Theme" });
+                    let names: Vec<(String, String)> = self.themes.iter().filter(|t| t.dark == dark).map(|t| (t.id.clone(), t.name.clone())).collect();
+                    let slot = if dark { &mut self.settings.theme_dark } else { &mut self.settings.theme_light };
+                    let cur = names.iter().find(|(id, _)| id == slot).map(|(_, n)| n.clone()).unwrap_or_default();
+                    egui::ComboBox::from_id_salt(dark).selected_text(cur).show_ui(ui, |ui| {
+                        for (id, n) in names {
+                            changed_theme |= ui.selectable_value(slot, id, n).changed();
+                        }
+                    });
+                    ui.end_row();
+                }
+                ui.label("Terminal Font");
+                let fams = self.families.get_or_insert_with(Self::font_families).clone();
+                let shown = if self.settings.font_family.is_empty() { "System default".to_string() } else { self.settings.font_family.clone() };
+                let before = self.settings.font_family.clone();
+                egui::ComboBox::from_id_salt("font").selected_text(shown).width(220.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.settings.font_family, String::new(), "System default");
+                    for f in fams {
+                        ui.selectable_value(&mut self.settings.font_family, f.clone(), f);
+                    }
+                });
+                if self.settings.font_family != before {
+                    install_fonts(ui.ctx(), &self.settings.font_family);
+                }
+                ui.end_row();
+                ui.label("Terminal Font Size");
+                // Typeable field plus a stepper of ±0.5, as in the original (0x100606bd2 / 0x100606cbd).
+                ui.horizontal(|ui| {
+                    let fs = &mut self.settings.font_size;
+                    if ui.button("−").on_hover_text("Smaller (Ctrl+-)").clicked() {
+                        *fs = (*fs - 0.5).max(FONT_MIN);
+                    }
+                    ui.add(egui::DragValue::new(fs).range(FONT_MIN..=FONT_MAX).speed(0.1).fixed_decimals(1).suffix(" pt"))
+                        .on_hover_text("Click to type a size, or drag; arrow keys change it");
+                    if ui.button("+").on_hover_text("Larger (Ctrl+=)").clicked() {
+                        *fs = (*fs + 0.5).min(FONT_MAX);
+                    }
+                    if ui.button("Reset").on_hover_text("Ctrl+0").clicked() {
+                        *fs = DEFAULT_FONT;
+                    }
+                });
+                ui.end_row();
+                ui.label("Startup Command");
+                ui.add(egui::TextEdit::singleline(&mut self.settings.startup_command).hint_text("your login shell"));
+                ui.end_row();
+                ui.label("Copy on Selection");
+                ui.checkbox(&mut self.settings.copy_on_select, "");
+                ui.end_row();
+                ui.label("Tabs in Toolbar");
+                ui.checkbox(&mut self.settings.tabs_on_top, "");
+                ui.end_row();
+                ui.label("Include Idle Processes in Activity");
+                ui.checkbox(&mut self.settings.idle_in_activity, "");
+                ui.end_row();
+                ui.label("Inactive Pane Content Opacity");
+                ui.add(egui::Slider::new(&mut self.settings.inactive_opacity, 0.1..=1.0)); // clamp 0x101ded548..0x101ded4a8 in 0x100a4ee18
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(VERSION).size(11.0).weak());
+        });
+        self.settings_open = open;
+        if changed_theme {
+            self.apply_theme();
+        }
+    }
+
+    fn find_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut close = false;
+        let mut step = None;
+        let mut changed = false;
+        if let Some(f) = self.find.as_mut() {
+            ui.horizontal_centered(|ui| {
+                ui.label("Find");
+                let r = ui.add(egui::TextEdit::singleline(&mut f.query).desired_width(260.0));
+                if f.focus {
+                    r.request_focus();
+                    f.focus = false;
+                }
+                changed = r.changed();
+                if r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    step = Some(!ui.input(|i| i.modifiers.shift));
+                    r.request_focus();
+                }
+                if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    close = true;
+                }
+                let (idx, total) = f.result;
+                ui.label(match (idx, total) {
+                    (_, 0) if !f.query.is_empty() => "No matches".to_string(),
+                    (Some(i), t) => format!("{} of {t}", i + 1),
+                    (None, t) if t > 0 => format!("{t} matches"),
+                    _ => String::new(),
+                });
+                if ui.button("▲").clicked() {
+                    step = Some(true);
+                }
+                if ui.button("▼").clicked() {
+                    step = Some(false);
+                }
+                if ui.button("Done").clicked() {
+                    close = true;
+                }
+            });
+        }
+        if changed || step.is_some() {
+            let q = self.find.as_ref().map(|f| f.query.clone()).unwrap_or_default();
+            let r = self.focused_term().map(|t| t.find(&q, step)).unwrap_or((None, 0));
+            if let Some(f) = self.find.as_mut() {
+                f.result = r;
+            }
+        }
+        if close {
+            self.find = None;
+            if let Some(t) = self.focused_term() {
+                t.find("", None);
+            }
+        }
+        let _ = ctx;
+    }
+}
+
+impl eframe::App for RexApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+
+        self.pump_rex();
+
+        // Output from every shell, then panes whose shell ended close (as in most terminals).
+        let mut exited = Vec::new();
+        let current_win: Option<u64> = self.window().map(|w| w.id);
+        let mut became_unread = Vec::new();
+        for (id, t) in self.terms.iter_mut() {
+            if t.pump(now) && t.exited {
+                exited.push(*id);
+            }
+            if t.status_changed_at == now {
+                became_unread.push(*id);
+            }
+        }
+        for id in became_unread {
+            for s in &mut self.sessions {
+                for w in &mut s.windows {
+                    if Some(w.id) != current_win && w.root.contains(id) {
+                        w.unread = true;
+                    }
+                }
+            }
+        }
+        if self.shot.is_none() {
+            for id in exited {
+                if self.terms.get(&id).is_some_and(|t| t.remote || t.rex.is_some()) {
+                    continue; // decided below once ssh's exit code is known
+                }
+                self.close_block(id);
+            }
+            // A remote shell that ended (exit, Ctrl+D) closes its pane; a lost connection
+            // (ssh exits with 255) keeps it, and Enter reattaches to the programs left running.
+            let ended: Vec<BlockId> = self
+                .terms
+                .iter_mut()
+                .filter(|(_, t)| t.remote && t.exited)
+                .filter_map(|(id, t)| t.exit_code().filter(|c| *c != 255).map(|_| *id))
+                .collect();
+            for id in ended {
+                self.close_block(id);
+            }
+        }
+        if now - self.last_check > 2.0 {
+            self.last_check = now;
+            for t in self.terms.values_mut() {
+                t.check_resume_owner();
+            }
+        }
+        if self.persist && now - self.last_save > 30.0 {
+            self.last_save = now;
+            self.save();
+        }
+
+        self.style_ui(&ctx);
+        self.handle_keys(&ctx);
+        let th = self.theme().clone();
+        let title = self.session().map(|s| format!("{} — Rex", s.name)).unwrap_or_else(|| "Rex".into());
+        if ctx.input(|i| i.viewport().title.as_deref() != Some(title.as_str())) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+
+        egui::Panel::top("toolbar")
+            .exact_size(40.0)
+            .frame(egui::Frame::new().fill(th.chrome()).inner_margin(egui::Margin::symmetric(8, 4)))
+            .show(ui, |ui| self.toolbar(ui, &ctx));
+        if self.settings.sidebar {
+            egui::Panel::left("sidebar")
+                .resizable(true)
+                .default_size(SIDEBAR_W)
+                .size_range(160.0..=420.0)
+                .frame(egui::Frame::new().fill(th.chrome()).inner_margin(egui::Margin::symmetric(10, 4)))
+                .show(ui, |ui| self.sidebar(ui, &ctx));
+        }
+        if self.settings.activity {
+            egui::Panel::right("activity")
+                .resizable(true)
+                .default_size(270.0)
+                .frame(egui::Frame::new().fill(th.chrome()).inner_margin(egui::Margin::symmetric(10, 4)))
+                .show(ui, |ui| self.activity(ui, &ctx));
+        }
+        if self.find.is_some() {
+            egui::Panel::bottom("find")
+                .exact_size(36.0)
+                .frame(egui::Frame::new().fill(th.chrome()).inner_margin(egui::Margin::symmetric(10, 4)))
+                .show(ui, |ui| self.find_bar(ui, &ctx));
+        }
+        egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(th.chrome())).show(ui, |ui| self.panes(ui, &ctx));
+
+        // Panes that aren't on screen still run (sessions keep going while you look elsewhere).
+        let (rows, cols) = self.last_term_size;
+        for id in self.pending.keys().copied().collect::<Vec<_>>() {
+            let _ = self.spawn_pending(&ctx, id, rows, cols);
+        }
+        self.overlay(&ctx);
+        if self.shortcuts_open {
+            self.shortcuts_window(&ctx);
+        }
+        if self.settings_open {
+            self.settings_window(&ctx);
+        }
+        if let Some((text, at)) = self.notice.clone() {
+            if now - at > 3.0 {
+                self.notice = None;
+            } else {
+                let screen = ctx.content_rect();
+                egui::Area::new(egui::Id::new("notice")).order(egui::Order::Tooltip).fixed_pos(pos2(screen.center().x - 140.0, screen.bottom() - 60.0)).show(&ctx, |ui| {
+                    egui::Frame::new().fill(th.raised()).corner_radius(8.0).inner_margin(10.0).stroke(Stroke::new(1.0, th.line())).show(ui, |ui| {
+                        ui.label(text);
+                    });
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+        // Spinners animate while something is working.
+        if self.terms.values().any(|t| t.status.map.values().any(|r| r.state == State::Working && r.progress.is_none())) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+
+        if let Some(shot) = self.shot.as_mut() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            shot.frames += 1;
+            if shot.done.load(Ordering::SeqCst) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if shot.frames >= 120 && !shot.requested {
+                shot.requested = true;
+                let (path, done) = (shot.path.clone(), shot.done.clone());
+                let c2 = ctx.clone();
+                ctx.request_screenshot(move |img| {
+                    let [w, h] = img.size;
+                    let mut buf = Vec::with_capacity(w * h * 4);
+                    for p in &img.pixels {
+                        buf.extend_from_slice(&p.to_srgba_unmultiplied());
+                    }
+                    if let Some(d) = path.parent() {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    if let Err(e) = image::save_buffer(&path, &buf, w as u32, h as u32, image::ColorType::Rgba8) {
+                        eprintln!("screenshot failed: {e}");
+                    }
+                    done.store(true, Ordering::SeqCst);
+                    c2.request_repaint();
+                });
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_keys_parse() {
+        assert_eq!(parse_chord("ctrl+0").key, Key::Num0);
+        assert_eq!(parse_chord("ctrl+plus").key, Key::Plus);
+        assert_eq!(parse_chord("ctrl+equals").key, Key::Equals);
+        assert!(KEYMAP.iter().all(|(k, _)| parse_chord(k).key != Key::Escape), "every shortcut names a real key");
+    }
+}
