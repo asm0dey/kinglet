@@ -1317,6 +1317,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "kinglet"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "base64 0.22.1",
+ "dirs",
+ "eframe",
+ "egui",
+ "getrandom 0.3.4",
+ "ghostty-vt",
+ "image",
+ "libc",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2275,25 +2294,6 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
-
-[[package]]
-name = "rex-linux"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "base64 0.22.1",
- "dirs",
- "eframe",
- "egui",
- "getrandom 0.3.4",
- "ghostty-vt",
- "image",
- "libc",
- "portable-pty",
- "serde",
- "serde_json",
- "sha2",
-]
 
 [[package]]
 name = "ring"

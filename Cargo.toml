@@ -1,5 +1,7 @@
 [package]
-name = "rex-linux"
+name = "kinglet"
+description = "A Linux client for Rex terminal servers, built on libghostty"
+license = "MIT"
 version = "0.1.0"
 edition = "2024"
 

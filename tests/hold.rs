@@ -35,7 +35,7 @@ fn shell_survives_disconnect() {
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("pane.sock");
     let spec = r#"{"argv":["/bin/sh"],"cwd":null,"env":[["PS1","$ "]],"rows":24,"cols":80,"token":"t"}"#;
-    let mut keeper = std::process::Command::new(env!("CARGO_BIN_EXE_rex-linux")).arg("--hold").arg(&sock).env("REX_HOLD_SPEC", spec).spawn().unwrap();
+    let mut keeper = std::process::Command::new(env!("CARGO_BIN_EXE_kinglet")).arg("--hold").arg(&sock).env("REX_HOLD_SPEC", spec).spawn().unwrap();
     let start = Instant::now();
     let mut s = loop {
         if let Ok(s) = UnixStream::connect(&sock) {

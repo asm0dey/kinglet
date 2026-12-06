@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kinglet
+GenericName=Terminal
+Comment=A Linux client for Rex terminal servers
+Exec=kinglet
+Icon=kinglet
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=kinglet
+Keywords=terminal;rex;ssh;multiplexer;

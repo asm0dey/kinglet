@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const VERSION: &str = "Rex for Linux 0.1.0";
+pub const VERSION: &str = concat!("Kinglet ", env!("CARGO_PKG_VERSION"));
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Window {
@@ -529,7 +529,7 @@ fn fuzzy(hay: &str, needle: &str) -> bool {
 }
 
 fn state_dir() -> std::path::PathBuf {
-    dirs::state_dir().unwrap_or_else(|| std::path::PathBuf::from(term::home()).join(".local/state")).join("rex-linux")
+    dirs::state_dir().unwrap_or_else(|| std::path::PathBuf::from(term::home()).join(".local/state")).join("rex-linux") // the name before Kinglet; kept so saved sessions carry over
 }
 
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1130,7 +1130,7 @@ impl RexApp {
                 let reply = if ok {
                     serde_json::json!({"call_id": call_id, "result": null})
                 } else {
-                    serde_json::json!({"call_id": call_id, "error": {"code": "not_supported", "message": "Rex for Linux has no such action"}})
+                    serde_json::json!({"call_id": call_id, "error": {"code": "not_supported", "message": "Kinglet has no such action"}})
                 };
                 self.rex_request(server, "client.reply", reply, Req::Other);
             }
@@ -2101,7 +2101,7 @@ impl RexApp {
     /// The picture taken with --screenshot: two sessions, split panes, programs reporting status.
     fn demo(&mut self) {
         let home = term::home();
-        self.new_session(Some("rex-linux".into()));
+        self.new_session(Some("kinglet".into()));
         let f = self.focused().unwrap();
         let nb = self.new_block(home.clone());
         if let Some(w) = self.window_mut() {
@@ -3482,7 +3482,7 @@ impl eframe::App for RexApp {
         self.style_ui(&ctx);
         self.handle_keys(&ctx);
         let th = self.theme().clone();
-        let title = self.session().map(|s| format!("{} — Rex", s.name)).unwrap_or_else(|| "Rex".into());
+        let title = self.session().map(|s| format!("{} — Kinglet", s.name)).unwrap_or_else(|| "Kinglet".into());
         if ctx.input(|i| i.viewport().title.as_deref() != Some(title.as_str())) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }

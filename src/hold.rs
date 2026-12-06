@@ -30,6 +30,7 @@ struct HoldSpec {
 
 pub fn dir() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    // The name before Kinglet; kept so running panes stay reachable after an update.
     base.join(format!("rex-linux-{}", unsafe { libc::getuid() }))
 }
 

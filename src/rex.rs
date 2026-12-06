@@ -307,7 +307,7 @@ fn handshake(target: &Target, token: Option<&str>) -> std::io::Result<(WsReader,
     let mut hello = json!({
         "type": "hello",
         "api_revision": API_REVISION,
-        "client": {"kind": "app", "platform": "linux", "name": "Rex for Linux", "version": env!("CARGO_PKG_VERSION")},
+        "client": {"kind": "app", "platform": "linux", "name": "Kinglet", "version": env!("CARGO_PKG_VERSION")},
     });
     if let Some(t) = token {
         hello["reconnect_token"] = json!(t);
@@ -869,11 +869,14 @@ mod live {
         panic!("no response to {id}");
     }
 
-    /// Runs against a real server: `REX_TEST_HOST=kodi cargo test live -- --ignored --nocapture`.
+    /// Runs against a real server: `REX_TEST_HOST=<host> cargo test live -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn live_session_roundtrip() {
-        let host = std::env::var("REX_TEST_HOST").unwrap_or_else(|_| "kodi".into());
+        let Ok(host) = std::env::var("REX_TEST_HOST") else {
+            eprintln!("skipped: set REX_TEST_HOST to an ssh host that runs a Rex server");
+            return;
+        };
         let target = Target::Ssh(host);
         let (ctl, rx) = Control::connect(&target, || {}).expect("connect");
         let created = wait(&rx, ctl.request("session.create", json!({"label": "rexlinux-test", "initial_windows": [{"layout": {"block": {"flavor": TERMINAL_FLAVOR}}}]})));
@@ -988,11 +991,14 @@ mod live_more {
         ctl.close();
     }
 
-    /// `REX_TEST_HOST=kodi cargo test live_reconnect -- --ignored --nocapture`
+    /// `REX_TEST_HOST=<host> cargo test live_reconnect -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn live_reconnect() {
-        let host = std::env::var("REX_TEST_HOST").unwrap_or_else(|_| "kodi".into());
+        let Ok(host) = std::env::var("REX_TEST_HOST") else {
+            eprintln!("skipped: set REX_TEST_HOST to an ssh host that runs a Rex server");
+            return;
+        };
         let target = Target::Ssh(host);
         let (ctl, rx) = Control::connect(&target, || {}).expect("connect");
         let mut ev = Vec::new();

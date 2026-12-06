@@ -1,4 +1,4 @@
-//! Rex for Linux: a terminal multiplexer app (sessions, tabs, split panes) on libghostty.
+//! Kinglet: a Linux client for Rex terminal servers (sessions, tabs, split panes) on libghostty.
 
 mod app;
 mod hold;
@@ -22,7 +22,10 @@ fn main() -> eframe::Result {
         std::process::exit(0);
     }
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
-    let mut viewport = egui::ViewportBuilder::default().with_title("Rex").with_app_id("rex").with_inner_size([1280.0, 800.0]).with_min_inner_size([640.0, 400.0]);
+    let mut viewport = egui::ViewportBuilder::default().with_title("Kinglet").with_app_id("kinglet").with_inner_size([1280.0, 800.0]).with_min_inner_size([640.0, 400.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/kinglet.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     if screenshot.is_some() {
         // Wayland compositors stop sending frames to a window that isn't shown, so the check
         // draws through X11 (XWayland), which keeps drawing.
@@ -34,5 +37,5 @@ fn main() -> eframe::Result {
         viewport = viewport.with_active(false);
     }
     let options = eframe::NativeOptions { viewport, clipboard_shortcuts: false, ..Default::default() };
-    eframe::run_native("Rex", options, Box::new(move |cc| Ok(Box::new(app::RexApp::new(&cc.egui_ctx, screenshot)))))
+    eframe::run_native("Kinglet", options, Box::new(move |cc| Ok(Box::new(app::RexApp::new(&cc.egui_ctx, screenshot)))))
 }

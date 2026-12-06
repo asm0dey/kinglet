@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Kinglet</title>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#0d1117"/>
+  <rect x="8.5" y="8.5" width="239" height="239" rx="55.5" fill="none" stroke="#30363d" stroke-width="3"/>
+  <!-- the crown -->
+  <path d="M62 116 V60 L96 90 L128 46 L160 90 L194 60 V116 Z" fill="#e3b341" stroke="#e3b341" stroke-width="10" stroke-linejoin="round"/>
+  <circle cx="62" cy="58" r="9" fill="#f2cc60"/>
+  <circle cx="128" cy="44" r="10" fill="#f2cc60"/>
+  <circle cx="194" cy="58" r="9" fill="#f2cc60"/>
+  <rect x="57" y="120" width="142" height="14" rx="5" fill="#c9952c"/>
+  <!-- the prompt -->
+  <path d="M70 158 L106 184 L70 210" fill="none" stroke="#58a6ff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M126 210 H186" fill="none" stroke="#c9d1d9" stroke-width="16" stroke-linecap="round"/>
+</svg>
