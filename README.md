@@ -52,12 +52,12 @@ close the window.
 
 ## Install
 
-Download `kinglet-0.1.0-linux-x86_64.tar.gz` from the
+Download `kinglet-0.1.1-linux-x86_64.tar.gz` from the
 [releases page](../../releases), then:
 
 ```sh
-tar xzf kinglet-0.1.0-linux-x86_64.tar.gz
-cd kinglet-0.1.0
+tar xzf kinglet-0.1.1-linux-x86_64.tar.gz
+cd kinglet-0.1.1
 ./install-linux.sh
 ```
 
