@@ -1555,7 +1555,7 @@ impl RexApp {
             "client.settings" => self.settings_open = !self.settings_open,
             "client.key_hints.show" => self.shortcuts_open = !self.shortcuts_open,
             "client.version.copy" => {
-                ctx.copy_text(VERSION.into());
+                copy_text(VERSION.into());
                 self.notice(ctx, "Copied version info");
             }
             "client.close" => {
@@ -1889,7 +1889,7 @@ impl RexApp {
             }
             "pane.copy_id" => {
                 if let Some(f) = self.focused() {
-                    ctx.copy_text(format!("{f}"));
+                    copy_text(format!("{f}"));
                     self.notice(ctx, "Copied block ID");
                 }
             }
@@ -1900,7 +1900,7 @@ impl RexApp {
                 }
             }
             "pane.paste" => {
-                let text = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok());
+                let text = paste_text();
                 if let (Some(text), Some(t)) = (text, self.focused_term()) {
                     t.paste(&text.replace("\r\n", "\n"));
                 }
@@ -1908,7 +1908,7 @@ impl RexApp {
             "pane.copy" => {
                 let text = self.focused_term().and_then(|t| t.selected_text());
                 if let Some(text) = text {
-                    ctx.copy_text(text);
+                    copy_text(text);
                     self.notice(ctx, "Copied");
                 }
             }
@@ -2766,7 +2766,7 @@ impl RexApp {
             }
             if resp.drag_stopped() && self.settings.copy_on_select {
                 if let Some(text) = t.selected_text() {
-                    ctx.copy_text(text);
+                    copy_text(text);
                 }
             }
             if resp.clicked() {
@@ -2778,12 +2778,12 @@ impl RexApp {
                     let (x, y) = cell_at(pp);
                     let text = t.select_at(x, y, resp.triple_clicked());
                     if let (Some(text), true) = (text, self.settings.copy_on_select) {
-                        ctx.copy_text(text);
+                        copy_text(text);
                     }
                 }
             }
             if resp.middle_clicked() {
-                if let Some(text) = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()) {
+                if let Some(text) = paste_text() {
                     t.paste(&text);
                 }
             }
@@ -3692,4 +3692,32 @@ mod tests {
         assert_eq!(parse_chord("ctrl+equals").key, Key::Equals);
         assert!(KEYMAP.iter().all(|(k, _)| parse_chord(k).key != Key::Escape), "every shortcut names a real key");
     }
+}
+
+/// The system clipboard, kept open for the whole run: on X11 (and Wayland without data-control)
+/// copied text is only offered while the clipboard that set it is alive.
+static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+
+fn with_clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
+    let mut c = CLIPBOARD.lock().ok()?;
+    if c.is_none() {
+        *c = arboard::Clipboard::new().ok();
+    }
+    f(c.as_mut()?)
+}
+
+fn copy_text(text: String) {
+    with_clipboard(|c| c.set_text(text).ok());
+}
+
+fn paste_text() -> Option<String> {
+    with_clipboard(|c| c.get_text().ok())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "needs a desktop session"]
+fn copy_then_paste_round_trips() {
+    copy_text("kinglet clipboard test".into());
+    assert_eq!(paste_text().as_deref(), Some("kinglet clipboard test"));
 }
