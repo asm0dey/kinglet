@@ -6,6 +6,9 @@
   "vulnerabilityAlerts": {
     "enabled": true
   },
+  "prBodyNotes": [
+    "**AI Disclosure:** None. Renovate, a rule-based dependency bot, opened this PR without AI assistance."
+  ],
   "docker": {
     "pinDigests": true
   },
