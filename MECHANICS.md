@@ -146,6 +146,23 @@ Rex 1.0.1 server; transport learned from the server binary (`rex __internal dial
   `session.close_window {undoable}`, close session → `session.destroy {undoable}`, undo →
   `client.undo_close`, zoom → `session.zoom_block`, renames → `session.set_label` /
   `session.set_window_label`, focus → `session.focus_block`.
-- Not yet: floating layers (only the tiled layer is drawn), keys through `client.key` (so the
-  server's Lua key bindings and actions don't run from this app's keyboard yet), data-stream
-  resume after a drop, reconnect tokens.
+- Plugins: on connect, `client.keymap {actions: this app's actions, server_actions: "all"}`.
+  Keys in a server session are matched against its bindings first (sequences like `ctrl+b>z`
+  included; `cmd`/`super` read as Ctrl+Shift on Linux). `client.key.forward` bindings (keys bound
+  to Lua functions) → `client.key` with the key event and any prefix; server actions → 
+  `client.action {origin:"key"}`; this app's actions run here. The command palette lists the
+  server's actions (`client.action {origin:"palette"}`). `client_actions` from an action
+  (`rex.client.queue`) and `client_perform_requested` events run this app's actions (reply with
+  `client.reply`). `client_prompt_requested` (`rex.ui.input` / `rex.ui.pick`, multiple,
+  allow_other) shows a prompt and replies `{text}` / `{ids}` / `{cancelled}`;
+  `client_prompt_ended` closes it. `keymap_changed` refetches the key map.
+- Floating panes: every non-tiled layer of the view (bounds as fractions of the window,
+  `minimized` not drawn) is drawn over the layout. Float Pane → `session.float_block`, New
+  Floating Pane → `session.new_layer`, Minimize → `session.set_layer_state`. Local sessions have
+  the same actions. New floats use [0.2, 0.15, 0.6, 0.65] (**estimated**).
+- Reconnecting: a dropped control connection retries (1, 2, 4, 8, 15, then every 30 s) with the
+  last `reconnect_token`; on welcome the app re-syncs (attach_all, list, attach, keymap). A
+  dropped data stream sends RESUME (`0x02`, token, exact byte count) within the stream's
+  keep time; a refused resume starts a new stream with a new ticket.
+- Not yet: key modes (bindings inside a mode are skipped), moving or resizing floating windows,
+  docking a floating pane back into a server's layout.

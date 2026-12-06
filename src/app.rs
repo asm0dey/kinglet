@@ -26,6 +26,61 @@ pub struct Window {
     pub zoomed: bool,
     #[serde(default)]
     pub unread: bool,
+    /// Floating panes over the layout, back to front.
+    #[serde(default)]
+    pub floats: Vec<Float>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Float {
+    pub id: u64,
+    /// [x, y, w, h] as fractions of the window, as the Rex server describes floating layers.
+    pub bounds: [f32; 4],
+    pub minimized: bool,
+    pub root: Node,
+}
+
+/// Where a new floating pane goes (estimated: centred, 60% of the window).
+const FLOAT_BOUNDS: [f32; 4] = [0.2, 0.15, 0.6, 0.65];
+
+impl Window {
+    /// Every pane: the layout's, then the floating ones'.
+    pub fn leaves(&self, out: &mut Vec<BlockId>) {
+        self.root.leaves(out);
+        for f in &self.floats {
+            f.root.leaves(out);
+        }
+    }
+
+    pub fn contains(&self, b: BlockId) -> bool {
+        self.root.contains(b) || self.floats.iter().any(|f| f.root.contains(b))
+    }
+
+    pub fn float_of(&self, b: BlockId) -> Option<usize> {
+        self.floats.iter().position(|f| f.root.contains(b))
+    }
+
+    /// Takes a pane out. False when it was the window's last one.
+    pub fn remove(&mut self, b: BlockId) -> bool {
+        if let Some(i) = self.float_of(b) {
+            if !self.floats[i].root.remove(b) {
+                self.floats.remove(i);
+            }
+        } else if !self.root.remove(b) {
+            if self.floats.is_empty() {
+                return false;
+            }
+            // The layout's last pane went: the first floating pane takes the layout's place.
+            self.root = self.floats.remove(0).root;
+        }
+        if self.focused == b {
+            let mut ids = Vec::new();
+            self.leaves(&mut ids);
+            self.focused = ids[0];
+        }
+        self.zoomed = false;
+        true
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -59,6 +114,9 @@ enum Req {
     View(String),
     Ticket(String, String),
     Create,
+    Keymap,
+    /// client.action: perform the client actions it queues (rex.client.queue).
+    Action,
     Other(&'static str),
 }
 
@@ -69,6 +127,39 @@ struct RexServer {
     ctl: Arc<rex::Control>,
     rx: std::sync::mpsc::Receiver<rex::Incoming>,
     reqs: HashMap<u64, Req>,
+    /// Lost the connection and reconnecting.
+    down: bool,
+    /// Key bindings from the server's configuration file and scripts (plugins), mode-less ones.
+    bindings: Vec<(Vec<String>, String, serde_json::Value)>,
+    /// Actions the server performs (configuration file `rex.action`s and block actions).
+    actions: Vec<(String, String, String)>,
+    /// Keys typed so far of a key sequence such as ctrl+b > c.
+    prefix: Vec<(Key, egui::Modifiers)>,
+}
+
+impl RexServer {
+    fn new(name: String, target: rex::Target, ctl: Arc<rex::Control>, rx: std::sync::mpsc::Receiver<rex::Incoming>) -> Self {
+        RexServer { name, target, ctl, rx, reqs: HashMap::new(), down: false, bindings: Vec::new(), actions: Vec::new(), prefix: Vec::new() }
+    }
+
+    /// Everything a (re)connected client asks for: events, sessions, and the key map.
+    fn sync(&mut self) {
+        let id = self.ctl.request("session.attach_all", serde_json::json!({"event_scope": "session"}));
+        self.reqs.insert(id, Req::Other("watching sessions"));
+        let id = self.ctl.request("session.list", serde_json::json!({}));
+        self.reqs.insert(id, Req::List);
+        self.request_keymap();
+    }
+
+    fn request_keymap(&mut self) {
+        // The actions this app performs itself, so bindings to them resolve on the server.
+        let mut actions: Vec<serde_json::Value> = ACTIONS.iter().map(|(n, t, g)| serde_json::json!({"name": n, "kind": "client", "title": t, "category": g})).collect();
+        for (n, t) in [("pane.split", "Split Pane"), ("pane.focus", "Focus Pane"), ("pane.move", "Move Pane"), ("pane.resize", "Resize Pane"), ("client.tab.goto", "Go to Tab"), ("pane.float", "Float Pane"), ("pane.new_floating", "New Floating Pane"), ("pane.minimize_floating", "Minimize Floating Window"), ("pane.minimize_all_floating", "Minimize All Floating Windows")] {
+            actions.push(serde_json::json!({"name": n, "kind": "client", "title": t}));
+        }
+        let id = self.ctl.request("client.keymap", serde_json::json!({"actions": actions, "server_actions": "all"}));
+        self.reqs.insert(id, Req::Keymap);
+    }
 }
 
 type ConnResult = (String, String, String, std::io::Result<rex::DataConn>);
@@ -175,6 +266,8 @@ enum Overlay {
     Themes { query: String, sel: usize, before: String },
     Hosts { query: String, sel: usize, remove: bool },
     Input { title: String, text: String, what: Input },
+    /// A question from a server action (rex.ui.input / rex.ui.pick).
+    Prompt { server: String, call_id: String, action: String, prompt: serde_json::Value, text: String, sel: usize, chosen: std::collections::HashSet<String> },
 }
 
 struct Find {
@@ -304,6 +397,10 @@ const KEYMAP: &[(&str, &str)] = &[
     ("ctrl+alt+[", "client.navigate.back"),
     ("ctrl+alt+]", "client.navigate.forward"),
     ("ctrl+shift+enter", "pane.zoom"),
+    // Mac: alt+cmd+enter, alt+cmd+m, alt+shift+cmd+enter.
+    ("ctrl+alt+shift+f", "pane.float"),
+    ("ctrl+alt+m", "pane.minimize_floating"),
+    ("ctrl+alt+shift+m", "pane.minimize_all_floating"),
     ("ctrl+shift+g", "pane.go_to_directory"),
     ("ctrl+alt+i", "pane.insert_path"),
     ("ctrl+shift+c", "pane.copy"),
@@ -380,6 +477,10 @@ const ACTIONS: &[(&str, &str, &str)] = &[
     ("pane.move.up", "Move Pane Up", "Pane"),
     ("pane.move.down", "Move Pane Down", "Pane"),
     ("pane.zoom", "Zoom Pane", "Pane"),
+    ("pane.float", "Float Pane", "Pane"),
+    ("pane.new_floating", "New Floating Pane", "Pane"),
+    ("pane.minimize_floating", "Minimize Floating Window", "Pane"),
+    ("pane.minimize_all_floating", "Minimize All Floating Windows", "Pane"),
     ("pane.close", "Close Pane", "Pane"),
     ("pane.close_others", "Close Other Panes", "Pane"),
     ("pane.balance", "Balance Splits", "Pane"),
@@ -583,7 +684,8 @@ impl RexApp {
                 app.demo();
                 // For checking against a real Rex server: REX_DEMO_HOST=<ssh host>.
                 if let Ok(h) = std::env::var("REX_DEMO_HOST") {
-                    app.rex_connect(h.clone(), rex::Target::Ssh(h), true);
+                    let t = if h.starts_with('/') { rex::Target::Local(h.clone().into()) } else { rex::Target::Ssh(h.clone()) };
+                    app.rex_connect(h, t, true);
                 }
                 app.shot = Some(Shot { path, frames: 0, requested: false, done: Arc::new(AtomicBool::new(false)) });
             }
@@ -596,7 +698,7 @@ impl RexApp {
                 for s in &app.sessions {
                     for w in &s.windows {
                         let mut ids = Vec::new();
-                        w.root.leaves(&mut ids);
+                        w.leaves(&mut ids);
                         keep.extend(ids);
                     }
                 }
@@ -658,7 +760,7 @@ impl RexApp {
 
     fn new_window(&mut self, cwd: String) -> Window {
         let b = self.new_block(cwd);
-        Window { id: self.alloc(), label: None, root: Node::Leaf(b), focused: b, zoomed: false, unread: false }
+        Window { id: self.alloc(), label: None, root: Node::Leaf(b), focused: b, zoomed: false, unread: false, floats: Vec::new() }
     }
 
     fn new_session(&mut self, name: Option<String>) {
@@ -734,8 +836,12 @@ impl RexApp {
         for w in &view.windows {
             let Some(layout) = &w.layout else { continue };
             let root = conv(self, layout);
+            let floats: Vec<Float> = w.floats.iter().map(|f| Float { id: self.rid(&f.id), bounds: f.bounds, minimized: f.minimized, root: conv(self, &f.layout) }).collect();
             let mut leaves = Vec::new();
             root.leaves(&mut leaves);
+            for f in &floats {
+                f.root.leaves(&mut leaves);
+            }
             let focused = w.focused.as_deref().map(|b| self.rid(b)).filter(|b| leaves.contains(b)).unwrap_or(leaves[0]);
             let id = self.rid(&w.id);
             if view.active.as_deref() == Some(w.id.as_str()) {
@@ -745,17 +851,17 @@ impl RexApp {
             // The server's default label ("Window 89abcdef") reads worse than the terminal's title.
             let default_label = w.label.strip_prefix("Window ").is_some_and(|h| h.len() == 8 && h.chars().all(|c| c.is_ascii_hexdigit()));
             let label = (!w.label.is_empty() && !default_label).then(|| w.label.clone());
-            windows.push(Window { id, label, root, focused, zoomed: w.zoomed.is_some(), unread });
+            windows.push(Window { id, label, root, focused, zoomed: w.zoomed.is_some(), unread, floats });
         }
         let mut blocks = Vec::new();
         for w in &windows {
-            w.root.leaves(&mut blocks);
+            w.leaves(&mut blocks);
         }
         // Panes whose blocks left the view go away (the server closed them).
         let gone: Vec<BlockId> = old
             .map(|i| self.sessions[i].windows.iter().flat_map(|w| {
                 let mut l = Vec::new();
-                w.root.leaves(&mut l);
+                w.leaves(&mut l);
                 l
             }).filter(|b| !blocks.contains(b)).collect())
             .unwrap_or_default();
@@ -793,6 +899,15 @@ impl RexApp {
             self.current = self.sessions.iter().position(|s| s.id == id).unwrap_or(self.current);
             self.remember();
         }
+        // A stream that ended for good (not resumable) starts over with a new ticket.
+        for b in &blocks {
+            if self.terms.get(b).is_some_and(|t| t.rex.is_some() && t.exited) {
+                self.terms.remove(b);
+                if let Some(k) = self.server_id_of(*b) {
+                    self.streams.remove(&k);
+                }
+            }
+        }
         // A data stream for every terminal, so output and status reach the app.
         for b in blocks {
             let Some(bid) = self.server_id_of(b) else { continue };
@@ -809,11 +924,8 @@ impl RexApp {
             self.connecting.remove(&name);
             match r {
                 Ok((ctl, rx)) => {
-                    let mut sv = RexServer { name: name.clone(), target, ctl, rx, reqs: HashMap::new() };
-                    let id = sv.ctl.request("session.attach_all", serde_json::json!({"event_scope": "session"}));
-                    sv.reqs.insert(id, Req::Other("watching sessions"));
-                    let id = sv.ctl.request("session.list", serde_json::json!({}));
-                    sv.reqs.insert(id, Req::List);
+                    let mut sv = RexServer::new(name.clone(), target, ctl, rx);
+                    sv.sync();
                     if create {
                         let id = sv.ctl.request("session.create", serde_json::json!({"initial_windows": [{"layout": {"block": {"flavor": rex::TERMINAL_FLAVOR}}}]}));
                         sv.reqs.insert(id, Req::Create);
@@ -889,6 +1001,43 @@ impl RexApp {
                             (Some(Req::Ticket(_, bid)), Err(_)) => {
                                 self.streams.remove(&bid);
                             }
+                            (Some(Req::Keymap), Ok(v)) => {
+                                let sv = &mut self.servers[i];
+                                // shortcut: bindings inside key modes are left out, until modes are supported.
+                                sv.bindings = v["bindings"]
+                                    .as_array()
+                                    .map(|bs| {
+                                        bs.iter()
+                                            .filter(|b| b["mode"].as_str().is_none_or(str::is_empty))
+                                            .filter_map(|b| {
+                                                let keys: Vec<String> = b["keys"].as_array()?.iter().filter_map(|k| k.as_str().map(str::to_string)).collect();
+                                                Some((keys, b["action"].as_str()?.to_string(), b["args"].clone()))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                sv.actions = v["actions"]
+                                    .as_array()
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter(|x| x["kind"] != "client")
+                                            .filter_map(|x| {
+                                                let n = x["name"].as_str()?.to_string();
+                                                let t = x["title"].as_str().filter(|t| !t.is_empty()).unwrap_or(&n).to_string();
+                                                let c = x["category"].as_str().filter(|c| !c.is_empty()).unwrap_or("Actions").to_string();
+                                                Some((n, t, c))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                            }
+                            (Some(Req::Action), Ok(v)) => {
+                                let ctx = self.ctx.clone();
+                                for a in v["client_actions"].as_array().cloned().unwrap_or_default() {
+                                    let name = a["action"].as_str().unwrap_or_default().to_string();
+                                    self.perform_client_action(&ctx, &name, &a["args"]);
+                                }
+                            }
                             (_, Err(e)) => {
                                 let ctx = self.ctx.clone();
                                 self.notice(&ctx, format!("{name}: {e}"));
@@ -897,6 +1046,21 @@ impl RexApp {
                         }
                     }
                     rex::Incoming::Event(ev) => self.rex_event(&name, &ev),
+                    rex::Incoming::Down(why) => {
+                        // Sessions stay on screen; the client reconnects with its token.
+                        self.servers[i].down = true;
+                        let ctx = self.ctx.clone();
+                        self.notice(&ctx, format!("Lost the connection to {name} ({why}); reconnecting…"));
+                    }
+                    rex::Incoming::Reconnected { .. } => {
+                        let sv = &mut self.servers[i];
+                        sv.down = false;
+                        sv.reqs.clear();
+                        sv.prefix.clear();
+                        sv.sync();
+                        let ctx = self.ctx.clone();
+                        self.notice(&ctx, format!("Reconnected to {name}"));
+                    }
                     rex::Incoming::Closed(why) => closed = Some(why),
                 }
             }
@@ -908,7 +1072,7 @@ impl RexApp {
                 for k in gone.into_iter().rev() {
                     for w in self.sessions[k].windows.clone() {
                         let mut l = Vec::new();
-                        w.root.leaves(&mut l);
+                        w.leaves(&mut l);
                         for b in l {
                             self.terms.remove(&b);
                         }
@@ -941,6 +1105,43 @@ impl RexApp {
                     }
                 }
             }
+            Some("keymap_changed") => {
+                if let Some(sv) = self.servers.iter_mut().find(|s| s.name == server) {
+                    sv.request_keymap();
+                }
+            }
+            Some("client_perform_requested") => {
+                let p = &ev["payload"];
+                let call_id = p["call_id"].clone();
+                let ctx = self.ctx.clone();
+                let ok = self.perform_client_action(&ctx, p["action"].as_str().unwrap_or_default(), &p["args"]);
+                let reply = if ok {
+                    serde_json::json!({"call_id": call_id, "result": null})
+                } else {
+                    serde_json::json!({"call_id": call_id, "error": {"code": "not_supported", "message": "Rex for Linux has no such action"}})
+                };
+                self.rex_request(server, "client.reply", reply, Req::Other("reply"));
+            }
+            Some("client_prompt_requested") => {
+                let p = &ev["payload"];
+                let prompt = p["prompt"].clone();
+                let call_id = p["call_id"].as_str().unwrap_or_default().to_string();
+                if !matches!(prompt["kind"].as_str(), Some("input") | Some("pick")) {
+                    let reply = serde_json::json!({"call_id": call_id, "error": {"code": "not_supported", "message": "unknown prompt kind"}});
+                    self.rex_request(server, "client.reply", reply, Req::Other("reply"));
+                    return;
+                }
+                let chosen = prompt["items"].as_array().map(|it| it.iter().filter(|x| x["selected"] == true).filter_map(|x| x["id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+                let action = p["action"].as_str().unwrap_or_default().to_string();
+                let text = if prompt["kind"] == "input" { prompt["value"].as_str().unwrap_or_default().to_string() } else { String::new() };
+                self.overlay = Overlay::Prompt { server: server.to_string(), call_id, action, prompt, text, sel: 0, chosen };
+            }
+            Some("client_prompt_ended") => {
+                let id = ev["payload"]["call_id"].as_str().unwrap_or_default();
+                if matches!(&self.overlay, Overlay::Prompt { call_id, .. } if call_id == id) {
+                    self.overlay = Overlay::None;
+                }
+            }
             Some("session_created") => {
                 let sid = ev["payload"]["session"]["session_id"].as_str().unwrap_or_default().to_string();
                 self.rex_request(server, "session.attach", serde_json::json!({"session_id": sid}), Req::Attach);
@@ -950,7 +1151,7 @@ impl RexApp {
                 if let Some(i) = self.sessions.iter().position(|s| s.rex.as_ref().is_some_and(|r| r.session_id == sid)) {
                     for w in self.sessions[i].windows.clone() {
                         let mut l = Vec::new();
-                        w.root.leaves(&mut l);
+                        w.leaves(&mut l);
                         for b in l {
                             self.terms.remove(&b);
                         }
@@ -964,6 +1165,75 @@ impl RexApp {
             }
             _ => {}
         }
+    }
+
+    /// Runs one of this app's actions by its Rex name and arguments, for a key binding, a
+    /// `rex.client.queue` or a `client.perform`. False when there's no such action.
+    fn perform_client_action(&mut self, ctx: &egui::Context, name: &str, args: &serde_json::Value) -> bool {
+        let dir = args["direction"].as_str();
+        let mapped = match (name, dir) {
+            ("pane.split", d) => format!("pane.split.{}", d.unwrap_or("auto")),
+            ("pane.focus" | "pane.move" | "pane.resize", Some(d)) => format!("{name}.{d}"),
+            ("client.tab.goto", _) => format!("client.tab.goto:{}", args["index"].as_u64().unwrap_or(1)),
+            (n, _) if ACTIONS.iter().any(|(a, _, _)| *a == n) => n.to_string(),
+            _ => return false,
+        };
+        self.run(ctx, &mapped);
+        true
+    }
+
+    /// An action that runs on the server (a plugin's `rex.action`, or a block action).
+    fn rex_server_action(&mut self, action: &str, args: serde_json::Value, origin: &str) {
+        let Some(link) = self.session().and_then(|s| s.rex.clone()) else { return };
+        let mut payload = serde_json::json!({"action": action, "origin": origin, "session_id": link.session_id});
+        // Block actions take no arguments (server docs).
+        if !args.is_null() && !action.contains('.') {
+            payload["args"] = args;
+        }
+        self.rex_request(&link.server, "client.action", payload, Req::Action);
+    }
+
+    /// Keys for a session of a Rex server go through its key map first: plugin bindings
+    /// (`rex.bind` to a Lua function) are sent with `client.key`, actions bound in the
+    /// configuration file run. True when the key was used.
+    fn rex_key(&mut self, ctx: &egui::Context, key: Key, m: egui::Modifiers) -> bool {
+        let Some(link) = self.session().and_then(|s| s.rex.clone()) else { return false };
+        let Some(si) = self.servers.iter().position(|s| s.name == link.server && !s.down) else { return false };
+        if rex::key_names(key).is_none() {
+            return false;
+        }
+        let sv = &mut self.servers[si];
+        let mut seq = sv.prefix.clone();
+        seq.push((key, m));
+        let hits = |b: &Vec<String>| b.len() >= seq.len() && seq.iter().zip(b).all(|((k, m), spec)| rex::key_matches(spec, *k, m.ctrl, m.alt, m.shift));
+        let exact = sv.bindings.iter().find(|(keys, _, _)| keys.len() == seq.len() && hits(keys)).cloned();
+        let Some((_, action, args)) = exact else {
+            if sv.bindings.iter().any(|(keys, _, _)| keys.len() > seq.len() && hits(keys)) {
+                sv.prefix = seq; // the start of a key sequence
+                return true;
+            }
+            // An unfinished sequence's earlier keys never reach the terminal (server docs); this one does.
+            sv.prefix.clear();
+            return false;
+        };
+        sv.prefix.clear();
+        let is_server_action = sv.actions.iter().any(|(n, _, _)| *n == action);
+        if action == "client.key.forward" {
+            let prefix: Vec<String> = seq[..seq.len() - 1].iter().map(|(k, m)| rex::spell(*k, m.ctrl, m.alt, m.shift)).collect();
+            let mut payload = serde_json::json!({"session_id": link.session_id, "key": rex::key_event(key, m.ctrl, m.alt, m.shift)});
+            if let Some(b) = self.focused().and_then(|f| self.server_id_of(f)) {
+                payload["block_id"] = serde_json::json!(b);
+            }
+            if !prefix.is_empty() {
+                payload["prefix"] = serde_json::json!(prefix);
+            }
+            self.rex_request(&link.server, "client.key", payload, Req::Other("key"));
+        } else if is_server_action {
+            self.rex_server_action(&action, args, "key");
+        } else if !self.perform_client_action(ctx, &action, &args) {
+            return false;
+        }
+        true
     }
 
     /// Tab and pane focus chosen here go to the server, so every client agrees.
@@ -1011,6 +1281,31 @@ impl RexApp {
             "session.close" => ("session.destroy", serde_json::json!({"session_id": sid, "undoable": true})),
             "session.undo_close" => ("client.undo_close", serde_json::json!({})),
             "pane.zoom" => ("session.zoom_block", serde_json::json!({"session_id": sid, "block_id": focused})),
+            "pane.float" => {
+                let fid = self.focused();
+                let in_float = self.window().zip(fid).is_some_and(|(w, f)| w.float_of(f).is_some());
+                if in_float {
+                    // shortcut: docking a floating pane back into the layout isn't sent to the server yet.
+                    return true;
+                }
+                ("session.float_block", serde_json::json!({"session_id": sid, "block_id": focused, "bounds": FLOAT_BOUNDS}))
+            }
+            "pane.new_floating" => ("session.new_layer", serde_json::json!({"session_id": sid, "window_id": window, "bounds": FLOAT_BOUNDS, "layout": shell, "focus": true})),
+            "pane.minimize_floating" | "pane.minimize_all_floating" => {
+                let Some(w) = self.window().cloned() else { return true };
+                let all = name.ends_with("all_floating");
+                let targets: Vec<(u64, bool)> = if all {
+                    let hide = w.floats.iter().any(|x| !x.minimized);
+                    w.floats.iter().map(|x| (x.id, hide)).collect()
+                } else {
+                    w.float_of(w.focused).or(w.floats.len().checked_sub(1)).map(|i| vec![(w.floats[i].id, !w.floats[i].minimized)]).unwrap_or_default()
+                };
+                for (lid, hide) in targets {
+                    let layer = self.server_id_of(lid);
+                    self.rex_request(&server, "session.set_layer_state", serde_json::json!({"session_id": sid, "layer_id": layer, "state": if hide { "minimized" } else { "normal" }, "focus": !hide}), Req::Other("layer"));
+                }
+                return true;
+            }
             _ => return false,
         };
         self.rex_request(&server, method, payload, Req::Other("action"));
@@ -1029,7 +1324,7 @@ impl RexApp {
     }
 
     fn host_of(&self, block: BlockId) -> Option<Host> {
-        self.sessions.iter().find(|s| s.windows.iter().any(|w| w.root.contains(block))).and_then(|s| s.host.clone())
+        self.sessions.iter().find(|s| s.windows.iter().any(|w| w.contains(block))).and_then(|s| s.host.clone())
     }
 
     /// This computer, saved hosts, then ~/.ssh/config aliases not saved yet.
@@ -1084,7 +1379,7 @@ impl RexApp {
     /// The most pressing record of every pane in a window.
     fn window_status(&self, w: &Window) -> Option<Record> {
         let mut ids = Vec::new();
-        w.root.leaves(&mut ids);
+        w.leaves(&mut ids);
         ids.iter()
             .filter_map(|id| self.terms.get(id))
             .filter_map(|t| t.status.headline().map(|(_, r)| r.clone()))
@@ -1112,7 +1407,7 @@ impl RexApp {
         self.sessions[si].active = wi;
         let w = &mut self.sessions[si].windows[wi];
         w.unread = false;
-        if let Some(b) = block.filter(|b| w.root.contains(*b)) {
+        if let Some(b) = block.filter(|b| w.contains(*b)) {
             w.focused = b;
         }
         self.acknowledge_focused();
@@ -1153,7 +1448,7 @@ impl RexApp {
         let mut loc = None;
         for (si, s) in self.sessions.iter().enumerate() {
             for (wi, w) in s.windows.iter().enumerate() {
-                if w.root.contains(block) {
+                if w.contains(block) {
                     loc = Some((si, wi));
                 }
             }
@@ -1163,15 +1458,7 @@ impl RexApp {
         if let Some(t) = self.drop_term(block, host.as_ref()) {
             self.closed.push((self.sessions[si].id, t.cwd()));
         }
-        let w = &mut self.sessions[si].windows[wi];
-        if w.root.remove(block) {
-            if w.focused == block {
-                let mut ids = Vec::new();
-                w.root.leaves(&mut ids);
-                w.focused = ids[0];
-            }
-            w.zoomed = false;
-        } else {
+        if !self.sessions[si].windows[wi].remove(block) {
             self.close_window(si, wi);
         }
     }
@@ -1179,7 +1466,7 @@ impl RexApp {
     fn close_window(&mut self, si: usize, wi: usize) {
         let w = self.sessions[si].windows.remove(wi);
         let mut ids = Vec::new();
-        w.root.leaves(&mut ids);
+        w.leaves(&mut ids);
         let host = self.sessions[si].host.clone();
         for id in ids {
             if let Some(t) = self.drop_term(id, host.as_ref()) {
@@ -1198,7 +1485,7 @@ impl RexApp {
         let s = self.sessions.remove(si);
         for w in s.windows {
             let mut ids = Vec::new();
-            w.root.leaves(&mut ids);
+            w.leaves(&mut ids);
             for id in ids {
                 self.drop_term(id, s.host.as_ref());
             }
@@ -1213,6 +1500,10 @@ impl RexApp {
     // ---------- actions ----------
 
     fn run(&mut self, ctx: &egui::Context, action: &str) {
+        if let Some(server_action) = action.strip_prefix("rex:") {
+            self.rex_server_action(server_action, serde_json::Value::Null, "palette");
+            return;
+        }
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
         if self.rex_action(name) {
             return;
@@ -1414,7 +1705,7 @@ impl RexApp {
                 let next = name == "pane.focus_next";
                 if let Some(w) = self.window_mut() {
                     let mut ids = Vec::new();
-                    w.root.leaves(&mut ids);
+                    w.leaves(&mut ids);
                     if let Some(i) = ids.iter().position(|x| *x == w.focused) {
                         let n = ids.len();
                         w.focused = ids[if next { (i + 1) % n } else { (i + n - 1) % n }];
@@ -1451,6 +1742,62 @@ impl RexApp {
                     w.zoomed = !w.zoomed;
                 }
             }
+            "pane.float" => {
+                let Some(f) = self.focused() else { return };
+                let Some(w) = self.window_mut() else { return };
+                match w.float_of(f) {
+                    Some(i) => {
+                        // Back into the layout, beside the first pane there.
+                        if !w.floats[i].root.remove(f) {
+                            w.floats.remove(i);
+                        }
+                        let mut tiled = Vec::new();
+                        w.root.leaves(&mut tiled);
+                        w.root.split(tiled[0], f, Dir::Right);
+                    }
+                    None if matches!(w.root, Node::Leaf(_)) => {
+                        self.notice(ctx, "The only pane in the layout can't float");
+                        return;
+                    }
+                    None => {
+                        w.root.remove(f);
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        let w = self.window_mut().unwrap();
+                        w.floats.push(Float { id, bounds: FLOAT_BOUNDS, minimized: false, root: Node::Leaf(f) });
+                    }
+                }
+                if let Some(w) = self.window_mut() {
+                    w.focused = f;
+                    w.zoomed = false;
+                }
+            }
+            "pane.new_floating" => {
+                let nb = self.new_block(self.focused_cwd());
+                let id = self.alloc();
+                if let Some(w) = self.window_mut() {
+                    w.floats.push(Float { id, bounds: FLOAT_BOUNDS, minimized: false, root: Node::Leaf(nb) });
+                    w.focused = nb;
+                }
+            }
+            "pane.minimize_floating" | "pane.minimize_all_floating" => {
+                let all = name.ends_with("all_floating");
+                let f = self.focused();
+                if let Some(w) = self.window_mut() {
+                    if all {
+                        let hide = w.floats.iter().any(|x| !x.minimized);
+                        w.floats.iter_mut().for_each(|x| x.minimized = hide);
+                    } else if let Some(i) = f.and_then(|f| w.float_of(f)).or(w.floats.iter().rposition(|x| x.minimized).or(w.floats.len().checked_sub(1))) {
+                        w.floats[i].minimized = !w.floats[i].minimized;
+                    }
+                    // Focus leaves a hidden pane.
+                    if w.float_of(w.focused).is_some_and(|i| w.floats[i].minimized) {
+                        let mut tiled = Vec::new();
+                        w.root.leaves(&mut tiled);
+                        w.focused = tiled[0];
+                    }
+                }
+            }
             "pane.close" => {
                 if let Some(b) = self.focused() {
                     self.close_block(b);
@@ -1460,7 +1807,7 @@ impl RexApp {
                 if let Some(f) = self.focused() {
                     let mut ids = Vec::new();
                     if let Some(w) = self.window() {
-                        w.root.leaves(&mut ids);
+                        w.leaves(&mut ids);
                     }
                     for id in ids.into_iter().filter(|i| *i != f) {
                         self.close_block(id);
@@ -1488,11 +1835,11 @@ impl RexApp {
                 if let Some(w) = self.window_mut() {
                     w.root.remove(f);
                     let mut ids = Vec::new();
-                    w.root.leaves(&mut ids);
+                    w.leaves(&mut ids);
                     w.focused = ids[0];
                     w.zoomed = false;
                 }
-                let nw = Window { id: self.alloc(), label: None, root: Node::Leaf(f), focused: f, zoomed: false, unread: false };
+                let nw = Window { id: self.alloc(), label: None, root: Node::Leaf(f), focused: f, zoomed: false, unread: false, floats: Vec::new() };
                 if let Some(s) = self.sessions.get_mut(self.current) {
                     s.windows.insert(s.active + 1, nw);
                     s.active += 1;
@@ -1722,7 +2069,7 @@ impl RexApp {
         for s in &st.sessions {
             for w in &s.windows {
                 let mut ids = Vec::new();
-                w.root.leaves(&mut ids);
+                w.leaves(&mut ids);
                 for id in ids {
                     let b = blocks.get(&id);
                     let snapshot = b.and_then(|b| b.snapshot.as_ref()).and_then(|f| std::fs::read(dir.join("snapshots").join(f)).ok());
@@ -1755,6 +2102,15 @@ impl RexApp {
         };
         if let Some(p) = self.pending.get_mut(&f) {
             p.typed = Some(" clear; ls -la --color=always ~ | head -n 30\r".into());
+        }
+        let fl = self.new_block(home.clone());
+        if let Some(p) = self.pending.get_mut(&fl) {
+            p.label = Some("scratch".into());
+            p.typed = Some(" clear; echo 'A floating pane'\r".into());
+        }
+        let fid = self.alloc();
+        if let Some(w) = self.window_mut() {
+            w.floats.push(Float { id: fid, bounds: [0.3, 0.55, 0.4, 0.38], minimized: false, root: Node::Leaf(fl) });
         }
         if let Some(p) = self.pending.get_mut(&nb) {
             p.label = Some("build".into());
@@ -1798,6 +2154,10 @@ impl RexApp {
             match ev {
                 egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
                     let k = physical_key.unwrap_or(key);
+                    if !overlay_open && !typing_in_field && self.rex_key(ctx, k, modifiers) {
+                        skip_text = true;
+                        continue;
+                    }
                     let chord = Chord { ctrl: modifiers.ctrl, shift: modifiers.shift, alt: modifiers.alt, key: k };
                     // Match the physical key first, then what the layout types (e.g. Plus for Shift+=).
                     let found = self.keymap.iter().find(|(c, _)| *c == chord).or_else(|| self.keymap.iter().find(|(c, _)| *c == Chord { key, ..chord }));
@@ -1968,7 +2328,9 @@ impl RexApp {
                 chevron(p, rect.left_center() + vec2(10.0, 0.0), !s.collapsed, th.muted());
                 let name_r = p.text(rect.left_center() + vec2(22.0, 0.0), Align2::LEFT_CENTER, &s.name, FontId::proportional(13.5), th.fg);
                 if let Some(r) = &s.rex {
-                    p.text(pos2(name_r.right() + 6.0, rect.center().y), Align2::LEFT_CENTER, format!("on {}", r.server), FontId::proportional(11.5), th.muted());
+                    let down = self.servers.iter().any(|x| x.name == r.server && x.down);
+                    let txt = if down { format!("on {} · reconnecting…", r.server) } else { format!("on {}", r.server) };
+                    p.text(pos2(name_r.right() + 6.0, rect.center().y), Align2::LEFT_CENTER, txt, FontId::proportional(11.5), if down { th.ansi[3] } else { th.muted() });
                 }
                 if let Some(h) = &s.host {
                     if h.name != s.name {
@@ -2082,7 +2444,7 @@ impl RexApp {
         for (si, s) in self.sessions.iter().enumerate() {
             for w in &s.windows {
                 let mut ids = Vec::new();
-                w.root.leaves(&mut ids);
+                w.leaves(&mut ids);
                 for id in ids {
                     if let Some(t) = self.terms.get(&id) {
                         for (rid, r) in &t.status.map {
@@ -2247,10 +2609,20 @@ impl RexApp {
         let Some(win) = self.window().cloned() else { return };
         let mut rects = Vec::new();
         let full = layout::Rect { x: area.left() + GAP, y: area.top() + GAP, w: area.width() - 2.0 * GAP, h: area.height() - 2.0 * GAP };
+        let mut float_frames = Vec::new();
         if win.zoomed {
             rects.push((win.focused, full));
         } else {
             win.root.rects(full, GAP, &mut rects);
+            // Floating panes go over the layout, back to front.
+            for f in win.floats.iter().filter(|f| !f.minimized) {
+                let [x, y, w, h] = f.bounds;
+                let fr = layout::Rect { x: full.x + x * full.w, y: full.y + y * full.h, w: w * full.w, h: h * full.h };
+                let mut first = Vec::new();
+                f.root.leaves(&mut first);
+                float_frames.push((first[0], Rect::from_min_size(pos2(fr.x, fr.y), vec2(fr.w, fr.h))));
+                f.root.rects(fr, GAP, &mut rects);
+            }
         }
         self.rects = rects.clone();
         let multi = rects.len() > 1;
@@ -2278,6 +2650,13 @@ impl RexApp {
 
         for (id, r) in rects {
             let rect = Rect::from_min_size(pos2(r.x, r.y), vec2(r.w, r.h));
+            if let Some((_, fr)) = float_frames.iter().find(|(first, _)| *first == id) {
+                // A floating window: a shadow and a frame so it reads as above the layout.
+                let pf = ui.painter();
+                pf.add(egui::epaint::Shadow { offset: [0, 10], blur: 30, spread: 2, color: Color32::from_black_alpha(140) }.as_shape(*fr, 10.0));
+                pf.rect_filled(fr.expand(2.0), 10.0, th.chrome());
+                pf.rect_stroke(fr.expand(2.0), 10.0, Stroke::new(1.0, th.line()), StrokeKind::Outside);
+            }
             let focused = id == win.focused;
             let p = ui.painter_at(rect);
             p.rect_filled(rect, 8.0, th.bg);
@@ -2535,7 +2914,12 @@ impl RexApp {
         match overlay {
             Overlay::None => return,
             Overlay::Palette { mut query, mut sel } => {
-                let items: Vec<&(&str, &str, &str)> = ACTIONS.iter().filter(|(n, t, g)| query.is_empty() || fuzzy(&format!("{g} {t} {n}"), &query)).collect();
+                // This app's actions, then the current server's (plugins: rex.action, block actions).
+                let mut all: Vec<(String, String, String)> = ACTIONS.iter().map(|(n, t, g)| (n.to_string(), t.to_string(), g.to_string())).collect();
+                if let Some(sv) = self.session().and_then(|s| s.rex.as_ref()).and_then(|r| self.servers.iter().find(|x| x.name == r.server)) {
+                    all.extend(sv.actions.iter().map(|(n, t, c)| (format!("rex:{n}"), t.clone(), c.clone())));
+                }
+                let items: Vec<(String, String, String)> = all.into_iter().filter(|(n, t, g)| query.is_empty() || fuzzy(&format!("{g} {t} {n}"), &query)).collect();
                 sel = sel.min(items.len().saturating_sub(1));
                 if up { sel = sel.saturating_sub(1) }
                 if down { sel = (sel + 1).min(items.len().saturating_sub(1)) }
@@ -2548,12 +2932,13 @@ impl RexApp {
                         ui.separator();
                         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                             for (i, (n, t, g)) in items.iter().enumerate() {
+                                let (n, t, g) = (n.as_str(), t.as_str(), g.as_str());
                                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
                                 if i == sel {
                                     ui.painter().rect_filled(rect, 6.0, mix(th.raised(), th.accent(), 0.22));
                                     resp.scroll_to_me(None);
                                 }
-                                ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, *t, FontId::proportional(13.5), th.fg);
+                                ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, t, FontId::proportional(13.5), th.fg);
                                 let right = shortcut_of(n).map(chord_label).unwrap_or_else(|| g.to_string());
                                 ui.painter().text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, right, FontId::proportional(12.0), th.muted());
                                 if resp.clicked() {
@@ -2733,6 +3118,96 @@ impl RexApp {
                     }
                 } else if !esc {
                     next = Some(Overlay::Hosts { query, sel, remove });
+                }
+            }
+            Overlay::Prompt { server, call_id, action, prompt, mut text, mut sel, mut chosen } => {
+                let pick = prompt["kind"] == "pick";
+                let multiple = prompt["multiple"] == true;
+                let allow_other = prompt["allow_other"] == true;
+                let items: Vec<serde_json::Value> = prompt["items"]
+                    .as_array()
+                    .map(|it| it.iter().filter(|x| text.is_empty() || !pick || multiple || fuzzy(&format!("{} {}", x["title"].as_str().unwrap_or_default(), x["subtitle"].as_str().unwrap_or_default()), &text)).cloned().collect())
+                    .unwrap_or_default();
+                sel = sel.min(items.len().saturating_sub(1));
+                if up { sel = sel.saturating_sub(1) }
+                if down { sel = (sel + 1).min(items.len().saturating_sub(1)) }
+                let mut clicked = None;
+                let space = multiple && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Space));
+                area.show(ctx, |ui| {
+                    frame.show(ui, |ui| {
+                        ui.set_width(width - 20.0);
+                        let head = if action.is_empty() { prompt["title"].as_str().unwrap_or_default().to_string() } else { format!("{} · {}", prompt["title"].as_str().unwrap_or_default(), action) };
+                        ui.label(egui::RichText::new(head).size(12.0).color(th.muted()));
+                        let hint = prompt["placeholder"].as_str().unwrap_or(if pick { "Filter" } else { "" });
+                        ui.add(egui::TextEdit::singleline(&mut text).hint_text(hint).desired_width(f32::INFINITY).font(FontId::proportional(15.0))).request_focus();
+                        if pick {
+                            ui.separator();
+                            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                                for (k, it) in items.iter().enumerate() {
+                                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if it["subtitle"].is_string() { 40.0 } else { 28.0 }), Sense::click());
+                                    if k == sel {
+                                        ui.painter().rect_filled(rect, 6.0, mix(th.raised(), th.accent(), 0.22));
+                                    }
+                                    let id = it["id"].as_str().unwrap_or_default();
+                                    let mut x = rect.left() + 10.0;
+                                    if multiple {
+                                        let c = pos2(x + 6.0, rect.center().y);
+                                        ui.painter().rect_stroke(Rect::from_center_size(c, vec2(12.0, 12.0)), 3.0, Stroke::new(1.2, th.muted()), StrokeKind::Inside);
+                                        if chosen.contains(id) {
+                                            ui.painter().rect_filled(Rect::from_center_size(c, vec2(7.0, 7.0)), 2.0, th.accent());
+                                        }
+                                        x += 20.0;
+                                    }
+                                    let top = if it["subtitle"].is_string() { rect.top() + 13.0 } else { rect.center().y };
+                                    ui.painter().text(pos2(x, top), Align2::LEFT_CENTER, it["title"].as_str().unwrap_or(id), FontId::proportional(13.5), th.fg);
+                                    if let Some(sub) = it["subtitle"].as_str() {
+                                        ui.painter().text(pos2(x, rect.top() + 29.0), Align2::LEFT_CENTER, sub, FontId::proportional(11.5), th.muted());
+                                    }
+                                    if let Some(d) = it["detail"].as_str() {
+                                        ui.painter().text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, d, FontId::proportional(12.0), th.muted());
+                                    }
+                                    if resp.clicked() {
+                                        clicked = Some(k);
+                                    }
+                                }
+                            });
+                        }
+                        let confirm = prompt["confirm"].as_str().map(str::to_string).unwrap_or_else(|| if pick && !multiple { "Choose".into() } else { "OK".into() });
+                        ui.label(egui::RichText::new(format!("Enter: {confirm}   Esc: cancel{}", if multiple { "   Space: select" } else { "" })).size(11.0).color(th.muted()));
+                    });
+                });
+                let toggle = |chosen: &mut std::collections::HashSet<String>, it: Option<&serde_json::Value>| {
+                    if let Some(id) = it.and_then(|x| x["id"].as_str()) {
+                        if !chosen.remove(id) {
+                            chosen.insert(id.to_string());
+                        }
+                    }
+                };
+                let answer = if esc {
+                    Some(serde_json::json!({"cancelled": true}))
+                } else if !pick {
+                    enter.then(|| serde_json::json!({"text": text}))
+                } else if multiple {
+                    if space {
+                        toggle(&mut chosen, items.get(sel));
+                    }
+                    if let Some(k) = clicked {
+                        sel = k;
+                        toggle(&mut chosen, items.get(k));
+                    }
+                    // Keep the prompt's item order in the answer.
+                    let all = prompt["items"].as_array().cloned().unwrap_or_default();
+                    enter.then(|| serde_json::json!({"ids": all.iter().filter_map(|x| x["id"].as_str()).filter(|id| chosen.contains(*id)).collect::<Vec<_>>()}))
+                } else {
+                    match clicked.or(enter.then_some(sel)).and_then(|k| items.get(k)) {
+                        Some(it) => Some(serde_json::json!({"ids": [it["id"]]})),
+                        None if enter && allow_other && !text.trim().is_empty() => Some(serde_json::json!({"text": text})),
+                        None => None,
+                    }
+                };
+                match answer {
+                    Some(result) => self.rex_request(&server, "client.reply", serde_json::json!({"call_id": call_id, "result": result}), Req::Other("prompt")),
+                    None => next = Some(Overlay::Prompt { server, call_id, action, prompt, text, sel, chosen }),
                 }
             }
             Overlay::Input { title, mut text, what } => {
@@ -2955,7 +3430,7 @@ impl eframe::App for RexApp {
         for id in became_unread {
             for s in &mut self.sessions {
                 for w in &mut s.windows {
-                    if Some(w.id) != current_win && w.root.contains(id) {
+                    if Some(w.id) != current_win && w.contains(id) {
                         w.unread = true;
                     }
                 }
