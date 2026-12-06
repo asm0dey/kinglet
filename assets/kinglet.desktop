@@ -8,4 +8,4 @@ Icon=kinglet
 Terminal=false
 Categories=System;TerminalEmulator;
 StartupWMClass=kinglet
-Keywords=terminal;rex;ssh;multiplexer;
+Keywords=console;shell;rex;ssh;multiplexer;

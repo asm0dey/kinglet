@@ -41,12 +41,12 @@ cargo build --release
 ./target/release/kinglet
 ```
 
-To add it to your desktop's app list:
+To install it with its icon and app-menu entry (into `~/.local`; it builds first if needed):
 
 ```sh
-install -Dm755 target/release/kinglet ~/.local/bin/kinglet
-install -Dm644 assets/kinglet.svg ~/.local/share/icons/hicolor/scalable/apps/kinglet.svg
-install -Dm644 assets/kinglet.desktop ~/.local/share/applications/kinglet.desktop
+./install-linux.sh                              # for you
+PREFIX=/usr/local sudo -E ./install-linux.sh    # for everyone
+./install-linux.sh --uninstall                  # remove it again
 ```
 
 ## Use
