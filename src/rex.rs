@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 
 pub const API_REVISION: u64 = 31;
 pub const TERMINAL_FLAVOR: &str = "com.superlogical.terminal.shell";
-pub const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 
 /// Where a server is.
 #[derive(Clone, Debug, PartialEq)]
@@ -404,8 +403,8 @@ fn reader_loop(mut r: WsReader, ctl: Arc<Control>, tx: Sender<Incoming>, wake: i
 pub enum Data {
     /// Stream bytes (snapshot, then output).
     Bytes(Vec<u8>),
-    /// The stream ended, with the reason.
-    End(String),
+    /// The stream ended (closed, block gone, or not resumable).
+    End,
 }
 
 pub struct DataConn {
@@ -489,7 +488,8 @@ pub fn open_terminal(target: &Target, ticket: &str, wake: impl Fn() + Send + 'st
     std::thread::spawn(move || {
         let mut received: u64 = 0; // stream bytes handed on, for RESUME
         loop {
-            let why = match r.next() {
+            // Anything else is a drop: resume below.
+            match r.next() {
                 Ok(Msg::Binary(b)) => {
                     received += b.len() as u64;
                     if tx.send(Data::Bytes(b)).is_err() {
@@ -500,14 +500,13 @@ pub fn open_terminal(target: &Target, ticket: &str, wake: impl Fn() + Send + 'st
                 }
                 Ok(Msg::Text(_)) => continue,
                 // 1000 ended, 4000 block closed, 1008/1011/1013: start over, never resume.
-                Ok(Msg::Close(c, why)) if c != 1001 && c != 1006 => {
-                    let _ = tx.send(Data::End(format!("{c} {why}")));
+                Ok(Msg::Close(c, _)) if c != 1001 && c != 1006 => {
+                    let _ = tx.send(Data::End);
                     wake();
                     return;
                 }
-                Ok(Msg::Close(c, why)) => format!("{c} {why}"),
-                Err(e) => e.to_string(),
-            };
+                Ok(Msg::Close(..)) | Err(_) => {}
+            }
             if closing2.load(Ordering::SeqCst) {
                 return;
             }
@@ -545,7 +544,7 @@ pub fn open_terminal(target: &Target, ticket: &str, wake: impl Fn() + Send + 'st
                     }
                 }
                 None => {
-                    let _ = tx.send(Data::End(format!("lost: {why}")));
+                    let _ = tx.send(Data::End);
                     wake();
                     return;
                 }
@@ -1022,7 +1021,7 @@ mod live_more {
         while Instant::now() < end && !String::from_utf8_lossy(&got).contains("back-9") {
             match data.rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(Data::Bytes(b)) => got.extend(b),
-                Ok(Data::End(why)) => panic!("stream ended: {why}"),
+                Ok(Data::End) => panic!("stream ended"),
                 Err(_) => {}
             }
         }

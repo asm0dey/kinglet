@@ -11,7 +11,6 @@ pub struct ThemeDef {
     pub fg: String,
     pub cursor: String,
     pub sel_bg: String,
-    pub sel_fg: String,
     pub ansi: Vec<String>,
 }
 
@@ -24,7 +23,6 @@ pub struct Theme {
     pub fg: Color32,
     pub cursor: Color32,
     pub sel_bg: Color32,
-    pub sel_fg: Color32,
     pub ansi: [Color32; 16],
 }
 
@@ -50,7 +48,6 @@ pub fn all() -> Vec<Theme> {
                 fg: hex(&d.fg),
                 cursor: hex(&d.cursor),
                 sel_bg: hex(&d.sel_bg),
-                sel_fg: hex(&d.sel_fg),
                 ansi,
             }
         })

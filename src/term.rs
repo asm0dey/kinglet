@@ -134,7 +134,6 @@ pub struct CellView {
     pub fg: RgbColor,
     pub bg: Option<RgbColor>,
     pub bold: bool,
-    pub italic: bool,
     pub underline: bool,
     pub strike: bool,
 }
@@ -147,7 +146,6 @@ pub struct FrameView {
 }
 
 pub struct Term {
-    pub id: BlockId,
     vt: Terminal,
     render: RenderState,
     rows_it: RowIterator,
@@ -369,7 +367,6 @@ impl Term {
         let mut keys = key::Encoder::new().map_err(ioe)?;
         keys.set_alt_esc_prefix(true);
         Ok(Term {
-            id: s.id,
             vt,
             render: RenderState::new().map_err(ioe)?,
             rows_it: RowIterator::new().map_err(ioe)?,
@@ -402,7 +399,7 @@ impl Term {
     }
 
     /// A pane showing a block of a Rex server, fed by its terminal data stream.
-    pub fn rex(id: BlockId, ctl: std::sync::Arc<crate::rex::Control>, session: String, block: String, mut conn: crate::rex::DataConn, theme: &Theme) -> std::io::Result<Term> {
+    pub fn rex(ctl: std::sync::Arc<crate::rex::Control>, session: String, block: String, mut conn: crate::rex::DataConn, theme: &Theme) -> std::io::Result<Term> {
         let mut vt = Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: SCROLLBACK_BYTES }).map_err(ioe)?;
         apply_theme(&mut vt, theme);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -418,7 +415,6 @@ impl Term {
         let mut keys = key::Encoder::new().map_err(ioe)?;
         keys.set_alt_esc_prefix(true);
         Ok(Term {
-            id,
             vt,
             render: RenderState::new().map_err(ioe)?,
             rows_it: RowIterator::new().map_err(ioe)?,
@@ -839,7 +835,6 @@ impl Term {
                             fg,
                             bg,
                             bold: st.bold,
-                            italic: st.italic,
                             underline: !matches!(st.underline, ghostty_vt::style::Underline::None),
                             strike: st.strikethrough,
                         });

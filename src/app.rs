@@ -111,13 +111,13 @@ pub struct RexLink {
 enum Req {
     List,
     Attach,
-    View(String),
+    View,
     Ticket(String, String),
     Create,
     Keymap,
     /// client.action: perform the client actions it queues (rex.client.queue).
     Action,
-    Other(&'static str),
+    Other,
 }
 
 /// A connected Rex server and the requests waiting for its answers.
@@ -145,7 +145,7 @@ impl RexServer {
     /// Everything a (re)connected client asks for: events, sessions, and the key map.
     fn sync(&mut self) {
         let id = self.ctl.request("session.attach_all", serde_json::json!({"event_scope": "session"}));
-        self.reqs.insert(id, Req::Other("watching sessions"));
+        self.reqs.insert(id, Req::Other);
         let id = self.ctl.request("session.list", serde_json::json!({}));
         self.reqs.insert(id, Req::List);
         self.request_keymap();
@@ -950,7 +950,7 @@ impl RexApp {
             let id = self.rid(&bid);
             let th = self.theme().clone();
             let Some(sv) = self.servers.iter().find(|s| s.name == server) else { continue };
-            match r.and_then(|c| Term::rex(id, sv.ctl.clone(), sid.clone(), bid.clone(), c, &th)) {
+            match r.and_then(|c| Term::rex(sv.ctl.clone(), sid.clone(), bid.clone(), c, &th)) {
                 Ok(t) => {
                     self.terms.insert(id, t);
                 }
@@ -981,7 +981,7 @@ impl RexApp {
                                 }
                             }
                             (Some(Req::Attach), Ok(v)) => self.apply_view(&name, &v["view"]),
-                            (Some(Req::View(_)), Ok(v)) => self.apply_view(&name, &v),
+                            (Some(Req::View), Ok(v)) => self.apply_view(&name, &v),
                             (Some(Req::Create), Ok(v)) => {
                                 let sid = v["session_id"].as_str().unwrap_or_default().to_string();
                                 self.select_rex = Some(sid.clone());
@@ -1052,7 +1052,11 @@ impl RexApp {
                         let ctx = self.ctx.clone();
                         self.notice(&ctx, format!("Lost the connection to {name} ({why}); reconnecting…"));
                     }
-                    rex::Incoming::Reconnected { .. } => {
+                    rex::Incoming::Reconnected { resumed } => {
+                        if !resumed {
+                            // A new client owns nothing: claim the shown panes again.
+                            self.owned.clear();
+                        }
                         let sv = &mut self.servers[i];
                         sv.down = false;
                         sv.reqs.clear();
@@ -1101,7 +1105,7 @@ impl RexApp {
                     let rev = inner["payload"]["revision"].as_u64().unwrap_or(0);
                     let have = self.sessions.iter().find_map(|s| s.rex.as_ref().filter(|r| r.session_id == sid).map(|r| r.revision));
                     if have.is_none_or(|h| rev > h) {
-                        self.rex_request(server, "session.view", serde_json::json!({"session_id": sid}), Req::View(sid.clone()));
+                        self.rex_request(server, "session.view", serde_json::json!({"session_id": sid}), Req::View);
                     }
                 }
             }
@@ -1120,7 +1124,7 @@ impl RexApp {
                 } else {
                     serde_json::json!({"call_id": call_id, "error": {"code": "not_supported", "message": "Rex for Linux has no such action"}})
                 };
-                self.rex_request(server, "client.reply", reply, Req::Other("reply"));
+                self.rex_request(server, "client.reply", reply, Req::Other);
             }
             Some("client_prompt_requested") => {
                 let p = &ev["payload"];
@@ -1128,7 +1132,7 @@ impl RexApp {
                 let call_id = p["call_id"].as_str().unwrap_or_default().to_string();
                 if !matches!(prompt["kind"].as_str(), Some("input") | Some("pick")) {
                     let reply = serde_json::json!({"call_id": call_id, "error": {"code": "not_supported", "message": "unknown prompt kind"}});
-                    self.rex_request(server, "client.reply", reply, Req::Other("reply"));
+                    self.rex_request(server, "client.reply", reply, Req::Other);
                     return;
                 }
                 let chosen = prompt["items"].as_array().map(|it| it.iter().filter(|x| x["selected"] == true).filter_map(|x| x["id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
@@ -1227,7 +1231,7 @@ impl RexApp {
             if !prefix.is_empty() {
                 payload["prefix"] = serde_json::json!(prefix);
             }
-            self.rex_request(&link.server, "client.key", payload, Req::Other("key"));
+            self.rex_request(&link.server, "client.key", payload, Req::Other);
         } else if is_server_action {
             self.rex_server_action(&action, args, "key");
         } else if !self.perform_client_action(ctx, &action, &args) {
@@ -1249,7 +1253,7 @@ impl RexApp {
             r.sent = (Some(wid), Some(bid));
         }
         if let Some(b) = self.server_id_of(bid) {
-            self.rex_request(&link.server, "session.focus_block", serde_json::json!({"session_id": link.session_id, "block_id": b}), Req::Other("focus"));
+            self.rex_request(&link.server, "session.focus_block", serde_json::json!({"session_id": link.session_id, "block_id": b}), Req::Other);
         }
     }
 
@@ -1302,13 +1306,13 @@ impl RexApp {
                 };
                 for (lid, hide) in targets {
                     let layer = self.server_id_of(lid);
-                    self.rex_request(&server, "session.set_layer_state", serde_json::json!({"session_id": sid, "layer_id": layer, "state": if hide { "minimized" } else { "normal" }, "focus": !hide}), Req::Other("layer"));
+                    self.rex_request(&server, "session.set_layer_state", serde_json::json!({"session_id": sid, "layer_id": layer, "state": if hide { "minimized" } else { "normal" }, "focus": !hide}), Req::Other);
                 }
                 return true;
             }
             _ => return false,
         };
-        self.rex_request(&server, method, payload, Req::Other("action"));
+        self.rex_request(&server, method, payload, Req::Other);
         true
     }
 
@@ -1957,12 +1961,12 @@ impl RexApp {
         match what {
             Input::RenameSession(id) if self.sessions.iter().any(|s| s.id == id && s.rex.is_some()) => {
                 let link = self.sessions.iter().find(|s| s.id == id).and_then(|s| s.rex.clone()).unwrap();
-                self.rex_request(&link.server, "session.set_label", serde_json::json!({"session_id": link.session_id, "label": text}), Req::Other("rename"));
+                self.rex_request(&link.server, "session.set_label", serde_json::json!({"session_id": link.session_id, "label": text}), Req::Other);
             }
             Input::RenameTab(id) if self.sessions.iter().any(|s| s.rex.is_some() && s.windows.iter().any(|w| w.id == id)) => {
                 let link = self.sessions.iter().find(|s| s.windows.iter().any(|w| w.id == id)).and_then(|s| s.rex.clone()).unwrap();
                 let wid = self.server_id_of(id);
-                self.rex_request(&link.server, "session.set_window_label", serde_json::json!({"session_id": link.session_id, "window_id": wid, "label": text}), Req::Other("rename"));
+                self.rex_request(&link.server, "session.set_window_label", serde_json::json!({"session_id": link.session_id, "window_id": wid, "label": text}), Req::Other);
             }
             Input::RenameSession(id) => {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
@@ -2633,7 +2637,7 @@ impl RexApp {
             win.root.dividers(full, GAP, Vec::new(), &mut divs);
             for (i, (path, d, horiz, parent)) in divs.into_iter().enumerate() {
                 let r = Rect::from_min_size(pos2(d.x, d.y), vec2(d.w, d.h)).expand2(if horiz { vec2(2.0, 0.0) } else { vec2(0.0, 2.0) });
-                let resp = ui.interact(r, ui.id().with(("div", i)), Sense::drag());
+                let resp = ui.interact(r, ui.scope_id().with(("div", i)), Sense::drag());
                 if resp.hovered() || resp.dragged() {
                     ctx.set_cursor_icon(if horiz { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
                 }
@@ -2688,7 +2692,7 @@ impl RexApp {
             if let (Some(link), Some(bid)) = (self.session().and_then(|s| s.rex.clone()), self.server_id_of(id)) {
                 if self.terms.contains_key(&id) && self.owned.insert(bid.clone()) {
                     // The block follows its owner's size and colours (server docs, session.own_block).
-                    self.rex_request(&link.server, "session.own_block", serde_json::json!({"session_id": link.session_id, "block_ids": [bid], "mode": "take"}), Req::Other("own"));
+                    self.rex_request(&link.server, "session.own_block", serde_json::json!({"session_id": link.session_id, "block_ids": [bid], "mode": "take"}), Req::Other);
                 }
             }
             let Some(t) = self.terms.get_mut(&id) else {
@@ -2700,7 +2704,7 @@ impl RexApp {
             t.resize(rows, cols, cw as u32, ch as u32);
 
             // Mouse: focus, selection, scrolling.
-            let resp = ui.interact(rect, ui.id().with(("pane", id)), Sense::click_and_drag());
+            let resp = ui.interact(rect, ui.scope_id().with(("pane", id)), Sense::click_and_drag());
             let cell_at = |pp: Pos2| -> (u16, u32) {
                 let x = ((pp.x - inner.left()) / cw).floor().clamp(0.0, cols as f32 - 1.0) as u16;
                 let y = ((pp.y - inner.top()) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u32;
@@ -2907,7 +2911,7 @@ impl RexApp {
         let screen = ctx.content_rect();
         let width = 560.0_f32.min(screen.width() - 40.0);
         let frame = egui::Frame::new().fill(th.raised()).stroke(Stroke::new(1.0, th.line())).corner_radius(12.0).inner_margin(10.0).shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(90) });
-        let area = egui::Area::new(egui::Id::new("overlay")).order(egui::Order::Foreground).fixed_pos(pos2(screen.center().x - width / 2.0, screen.top() + 70.0));
+        let area = egui::Area::new(egui::Id::unique("overlay")).order(egui::Order::Foreground).fixed_pos(pos2(screen.center().x - width / 2.0, screen.top() + 70.0));
         let mut next = None;
         let mut run_action = None;
         let mut input_done = None;
@@ -3206,7 +3210,7 @@ impl RexApp {
                     }
                 };
                 match answer {
-                    Some(result) => self.rex_request(&server, "client.reply", serde_json::json!({"call_id": call_id, "result": result}), Req::Other("prompt")),
+                    Some(result) => self.rex_request(&server, "client.reply", serde_json::json!({"call_id": call_id, "result": result}), Req::Other),
                     None => next = Some(Overlay::Prompt { server, call_id, action, prompt, text, sel, chosen }),
                 }
             }
@@ -3518,7 +3522,7 @@ impl eframe::App for RexApp {
                 self.notice = None;
             } else {
                 let screen = ctx.content_rect();
-                egui::Area::new(egui::Id::new("notice")).order(egui::Order::Tooltip).fixed_pos(pos2(screen.center().x - 140.0, screen.bottom() - 60.0)).show(&ctx, |ui| {
+                egui::Area::new(egui::Id::unique("notice")).order(egui::Order::Tooltip).fixed_pos(pos2(screen.center().x - 140.0, screen.bottom() - 60.0)).show(&ctx, |ui| {
                     egui::Frame::new().fill(th.raised()).corner_radius(8.0).inner_margin(10.0).stroke(Stroke::new(1.0, th.line())).show(ui, |ui| {
                         ui.label(text);
                     });
@@ -3562,6 +3566,10 @@ impl eframe::App for RexApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save();
+        // A close frame ends this client on each server at once; its sessions keep running there.
+        for sv in &self.servers {
+            sv.ctl.close();
+        }
     }
 }
 
