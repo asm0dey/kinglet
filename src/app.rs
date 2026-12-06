@@ -2304,6 +2304,10 @@ impl RexApp {
             for ev in &events {
                 if let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = ev {
                     let k = physical_key.unwrap_or(*key);
+                    // Ctrl, Shift and Alt arrive as keys of their own: wait for the key they go with.
+                    if matches!(k, Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight | Key::AltLeft | Key::AltRight | Key::SuperLeft | Key::SuperRight) {
+                        continue;
+                    }
                     match k {
                         Key::Escape => {}
                         Key::Backspace | Key::Delete if !modifiers.any() => self.set_shortcut(action, String::new()),
