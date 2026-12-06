@@ -9,6 +9,7 @@ use crate::resume::{self, Outcome, ResumeRecord};
 use crate::status::{self, Records};
 use crate::theme::Theme;
 use ghostty_vt::key::{self, Mods};
+use ghostty_vt::mouse;
 use ghostty_vt::render::{CellIterator, RowIterator};
 use ghostty_vt::style::{Palette, RgbColor};
 use ghostty_vt::terminal::{Mode, Point, PointCoordinate, ScrollViewport};
@@ -804,31 +805,13 @@ impl Term {
     /// gets wheel events; on the alternate screen without that, arrow keys only when the program
     /// left alternate-scroll mode (1007) on; otherwise the history scrolls.
     pub fn wheel(&mut self, lines: isize, col: u16, row: u16) {
-        use ghostty_vt::mouse;
         let n = lines.unsigned_abs();
-        if self.vt.is_mouse_tracking().unwrap_or(false) {
-            let (cw, ch) = self.cell_px;
-            let (Ok(mut enc), Ok(mut ev)) = (mouse::Encoder::new(), mouse::Event::new()) else { return };
-            enc.set_options_from_terminal(&self.vt).set_size(mouse::EncoderSize {
-                screen_width: self.size.1 as u32 * cw,
-                screen_height: self.size.0 as u32 * ch,
-                cell_width: cw,
-                cell_height: ch,
-                padding_top: 0,
-                padding_bottom: 0,
-                padding_right: 0,
-                padding_left: 0,
-            });
+        if self.mouse_tracking() {
             // Buttons 4 and 5 are the wheel, up and down.
             let btn = if lines > 0 { mouse::Button::Four } else { mouse::Button::Five };
-            ev.set_action(mouse::Action::Press)
-                .set_button(Some(btn))
-                .set_position(mouse::Position { x: (col as u32 * cw + cw / 2) as f32, y: (row as u32 * ch + ch / 2) as f32 });
-            let mut out = Vec::new();
             for _ in 0..n {
-                let _ = enc.encode_to_vec(&ev, &mut out);
+                self.mouse(mouse::Action::Press, Some(btn), Mods::empty(), col, row, false);
             }
-            self.write(&out);
         } else if self.alt_screen() {
             if self.vt.mode(Mode::ALT_SCROLL).unwrap_or(false) {
                 let k = if lines > 0 { key::Key::ArrowUp } else { key::Key::ArrowDown };
@@ -838,6 +821,34 @@ impl Term {
             }
         } else {
             self.vt.scroll_viewport(ScrollViewport::Delta(-lines * 3));
+        }
+    }
+
+    /// Whether the program asked for mouse events (htop, mc, vim, Claude Code...).
+    pub fn mouse_tracking(&self) -> bool {
+        self.vt.is_mouse_tracking().unwrap_or(false)
+    }
+
+    /// Reports a mouse event over cell (col, row) to the program, in the format and tracking
+    /// mode it asked for (the encoder drops what that mode doesn't report, e.g. plain motion).
+    pub fn mouse(&mut self, action: mouse::Action, button: Option<mouse::Button>, mods: Mods, col: u16, row: u16, any_pressed: bool) {
+        let (cw, ch) = self.cell_px;
+        let (Ok(mut enc), Ok(mut ev)) = (mouse::Encoder::new(), mouse::Event::new()) else { return };
+        enc.set_options_from_terminal(&self.vt).set_any_button_pressed(any_pressed).set_size(mouse::EncoderSize {
+            screen_width: self.size.1 as u32 * cw,
+            screen_height: self.size.0 as u32 * ch,
+            cell_width: cw,
+            cell_height: ch,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        });
+        ev.set_action(action).set_button(button).set_mods(mods).set_position(mouse::Position { x: (col as u32 * cw + cw / 2) as f32, y: (row as u32 * ch + ch / 2) as f32 });
+        let mut out = Vec::new();
+        let _ = enc.encode_to_vec(&ev, &mut out);
+        if !out.is_empty() {
+            self.write(&out);
         }
     }
 
@@ -1432,6 +1443,31 @@ mod activity_and_image_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(n, 1, "the pane shows the image");
+    }
+
+    #[test]
+    fn clicks_reach_a_program_that_tracks_the_mouse() {
+        let theme = crate::theme::all().remove(0);
+        // Turns on mouse tracking in SGR format, then shows what it reads.
+        let cmd = r"printf '\033[?1000h\033[?1006h'; stty raw -echo; head -c 18 | cat -v; sleep 2";
+        let mut t = Term::spawn(Spawn { id: 1, cwd: "/", rows: 24, cols: 80, command: Some(cmd), ssh: None, hold: false, snapshot: None, resume: None, theme: &theme, ctx: egui::Context::default() }).unwrap();
+        let start = std::time::Instant::now();
+        let screen = |t: &mut Term| t.frame(|_| false).rows.iter().map(|r| r.iter().map(|c| c.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        let mut sent = false;
+        while start.elapsed() < std::time::Duration::from_secs(4) {
+            t.pump(start.elapsed().as_secs_f64());
+            if !sent && t.mouse_tracking() {
+                std::thread::sleep(std::time::Duration::from_millis(200)); // stty has run
+                t.mouse(mouse::Action::Press, Some(mouse::Button::Left), Mods::empty(), 2, 1, true);
+                t.mouse(mouse::Action::Release, Some(mouse::Button::Left), Mods::empty(), 2, 1, false);
+                sent = true;
+            }
+            if screen(&mut t).contains("^[[<0;3;2M^[[<0;3;2m") {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("program saw: {}", screen(&mut t));
     }
 
     #[test]

@@ -634,6 +634,9 @@ pub struct RexApp {
     rects: Vec<(BlockId, layout::Rect)>,
     cell: Vec2,
     drag_anchor: Option<(BlockId, (u16, u32))>,
+    /// The pane and button of a press reported to a program, and the last cell motion was reported for.
+    mouse_down: Option<(BlockId, ghostty_vt::mouse::Button)>,
+    mouse_cell: Option<(BlockId, (u16, u32))>,
     scroll_acc: f32,
     filter: String,
     focus_filter: bool,
@@ -680,6 +683,8 @@ impl RexApp {
             rects: Vec::new(),
             cell: vec2(8.0, 16.0),
             drag_anchor: None,
+            mouse_down: None,
+            mouse_cell: None,
             scroll_acc: 0.0,
             filter: String::new(),
             focus_filter: false,
@@ -2787,12 +2792,48 @@ impl RexApp {
                 let y = ((pp.y - inner.top()) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u32;
                 (x, y)
             };
-            if resp.drag_started() {
+            // A program that asked for the mouse gets clicks, drags and motion; Shift keeps
+            // them for selecting text, as in Ghostty.
+            let grabbed = t.mouse_tracking() && !ui.input(|i| i.modifiers.shift);
+            if grabbed {
+                use ghostty_vt::mouse::{Action, Button};
+                for e in ui.input(|i| i.events.clone()) {
+                    match e {
+                        egui::Event::PointerButton { pos, button, pressed, modifiers } => {
+                            let b = match button {
+                                egui::PointerButton::Primary => Button::Left,
+                                egui::PointerButton::Secondary => Button::Right,
+                                egui::PointerButton::Middle => Button::Middle,
+                                _ => continue,
+                            };
+                            let (x, y) = cell_at(pos);
+                            if pressed && resp.hovered() {
+                                self.mouse_down = Some((id, b));
+                                t.mouse(Action::Press, Some(b), term::mods(modifiers), x, y as u16, true);
+                            } else if !pressed && self.mouse_down.is_some_and(|(d, _)| d == id) {
+                                self.mouse_down = None;
+                                t.mouse(Action::Release, Some(b), term::mods(modifiers), x, y as u16, false);
+                            }
+                        }
+                        egui::Event::PointerMoved(pos) => {
+                            let held = self.mouse_down.filter(|(d, _)| *d == id).map(|(_, b)| b);
+                            let cell = cell_at(pos);
+                            if (held.is_some() || resp.hovered()) && self.mouse_cell != Some((id, cell)) {
+                                self.mouse_cell = Some((id, cell));
+                                let m = term::mods(ui.input(|i| i.modifiers));
+                                t.mouse(Action::Motion, held, m, cell.0, cell.1 as u16, held.is_some());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if resp.drag_started() && !grabbed {
                 if let Some(pp) = resp.interact_pointer_pos() {
                     self.drag_anchor = Some((id, cell_at(pp)));
                 }
             }
-            if resp.dragged() {
+            if resp.dragged() && !grabbed {
                 if let (Some((aid, a)), Some(pp)) = (self.drag_anchor, resp.interact_pointer_pos()) {
                     if aid == id {
                         t.select(Some(a), cell_at(pp));
@@ -2804,11 +2845,11 @@ impl RexApp {
                     copy_text(text);
                 }
             }
-            if resp.clicked() {
+            if resp.clicked() && !grabbed {
                 t.select(None, (0, 0));
             }
             // Double click selects a word, triple click a line.
-            if resp.double_clicked() || resp.triple_clicked() {
+            if (resp.double_clicked() || resp.triple_clicked()) && !grabbed {
                 if let Some(pp) = resp.interact_pointer_pos() {
                     let (x, y) = cell_at(pp);
                     let text = t.select_at(x, y, resp.triple_clicked());
@@ -2817,7 +2858,7 @@ impl RexApp {
                     }
                 }
             }
-            if resp.middle_clicked() {
+            if resp.middle_clicked() && !grabbed {
                 if let Some(text) = paste_text() {
                     t.paste(&text);
                 }
@@ -2835,8 +2876,10 @@ impl RexApp {
                 }
             }
             let clicked_here = resp.clicked() || resp.drag_started();
-            // Right-click menu: the everyday pane and tab actions, with their shortcuts.
-            resp.context_menu(|ui| {
+            // Right-click menu: the everyday pane and tab actions, with their shortcuts
+            // (Shift+right-click while a program has the mouse).
+            // An open menu stays open after Shift is let go.
+            if !grabbed || egui::Popup::is_any_open(ctx) { resp.context_menu(|ui| {
                 for (a, t) in [
                     ("pane.split.right", "Split Right"),
                     ("pane.split.down", "Split Down"),
@@ -2858,7 +2901,7 @@ impl RexApp {
                         ui.close();
                     }
                 }
-            });
+            }); }
 
             // Paint the grid: backgrounds, images below the text, text, images above it.
             let fv = t.frame(|k| self.textures.contains_key(&(id, k.0, k.1)));
