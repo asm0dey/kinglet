@@ -656,6 +656,8 @@ pub struct RexApp {
     conn_ch: (std::sync::mpsc::Sender<ConnResult>, std::sync::mpsc::Receiver<ConnResult>),
     ctl_ch: (std::sync::mpsc::Sender<CtlResult>, std::sync::mpsc::Receiver<CtlResult>),
     connecting: std::collections::HashSet<String>,
+    /// Images (Kitty graphics) on screen: (pane, image id, generation) → texture.
+    textures: HashMap<(BlockId, u32, u64), egui::TextureHandle>,
 }
 
 impl RexApp {
@@ -699,6 +701,7 @@ impl RexApp {
             conn_ch: std::sync::mpsc::channel(),
             ctl_ch: std::sync::mpsc::channel(),
             connecting: Default::default(),
+            textures: HashMap::new(),
         };
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         match screenshot {
@@ -735,6 +738,7 @@ impl RexApp {
             }
         }
         install_fonts(ctx, &app.settings.font_family);
+        term::install_png_decoder();
         app
     }
 
@@ -2139,7 +2143,12 @@ impl RexApp {
         let fl = self.new_block(home.clone());
         if let Some(p) = self.pending.get_mut(&fl) {
             p.label = Some("scratch".into());
-            p.typed = Some(" clear; echo 'A floating pane'\r".into());
+            // An image, sent with the Kitty graphics protocol through a temporary file (t=t).
+            let png = std::env::temp_dir().join("tty-graphics-protocol-kinglet-demo.png");
+            let _ = std::fs::write(&png, include_bytes!("../assets/kinglet.png"));
+            use base64::Engine;
+            let path = base64::engine::general_purpose::STANDARD.encode(png.to_string_lossy().as_bytes());
+            p.typed = Some(format!(" clear; echo 'A floating pane with an image:'; printf '\\033_Gf=100,a=T,t=t,c=16,r=7;{path}\\033\\\\'; echo\r"));
         }
         let fid = self.alloc();
         if let Some(w) = self.window_mut() {
@@ -2481,8 +2490,11 @@ impl RexApp {
                 w.leaves(&mut ids);
                 for id in ids {
                     if let Some(t) = self.terms.get(&id) {
+                        // What the shell's marks and output tell is only shown when the program itself says nothing.
+                        let synthetic = |k: &str| matches!(k, "command" | "output");
+                        let reported = t.status.map.iter().any(|(k, r)| !synthetic(k) && r.state != State::Idle);
                         for (rid, r) in &t.status.map {
-                            if r.state == State::Idle && !self.settings.idle_in_activity {
+                            if r.state == State::Idle && !self.settings.idle_in_activity || reported && synthetic(rid) {
                                 continue;
                             }
                             let app = t.status.app_of(rid).unwrap_or_default();
@@ -2813,16 +2825,38 @@ impl RexApp {
                 }
             });
 
-            // Paint the grid.
-            let fv = t.frame();
+            // Paint the grid: backgrounds, images below the text, text, images above it.
+            let fv = t.frame(|k| self.textures.contains_key(&(id, k.0, k.1)));
             let bgc = c32(fv.bg);
             p.rect_filled(body.shrink(1.0), 6.0, bgc);
+            let shown: std::collections::HashSet<(u32, u64)> = fv.images.iter().map(|i| i.key).collect();
+            self.textures.retain(|(b, i, g), _| *b != id || shown.contains(&(*i, *g)));
+            for im in &fv.images {
+                if let Some((w, h, px)) = &im.pixels {
+                    let tex = ctx.load_texture(format!("kitty-{id}-{}-{}", im.key.0, im.key.1), egui::ColorImage::from_rgba_unmultiplied([*w, *h], px), egui::TextureOptions::LINEAR);
+                    self.textures.insert((id, im.key.0, im.key.1), tex);
+                }
+            }
+            // Image pixels are in the cell size given to libghostty (whole pixels); scale to ours.
+            let (sx, sy) = (cw / (cw as u32).max(1) as f32, ch / (ch as u32).max(1) as f32);
+            let draw_images = |above: bool| {
+                for im in fv.images.iter().filter(|i| i.above_text == above) {
+                    let Some(tex) = self.textures.get(&(id, im.key.0, im.key.1)) else { continue };
+                    let x = inner.left() + im.col as f32 * cw + im.offset.0 as f32 * sx;
+                    let y = inner.top() + im.row as f32 * ch + im.offset.1 as f32 * sy;
+                    let r = Rect::from_min_size(pos2(x, y), vec2(im.draw.0 as f32 * sx, im.draw.1 as f32 * sy));
+                    let (iw, ih) = (im.size.0.max(1) as f32, im.size.1.max(1) as f32);
+                    let (s0, s1, s2, s3) = im.source;
+                    let (s2, s3) = (if s2 == 0 { iw } else { s2 as f32 }, if s3 == 0 { ih } else { s3 as f32 });
+                    let uv = Rect::from_min_max(pos2(s0 as f32 / iw, s1 as f32 / ih), pos2((s0 as f32 + s2) / iw, (s1 as f32 + s3) / ih));
+                    p.image(tex.id(), r.intersect(inner.expand(PAD)), uv, Color32::WHITE);
+                }
+            };
             for (y, row) in fv.rows.iter().enumerate() {
                 let top = inner.top() + y as f32 * ch;
                 if top + ch > inner.bottom() + 0.5 {
                     break;
                 }
-                // backgrounds
                 let mut x = 0;
                 while x < row.len() {
                     if let Some(bg) = row[x].bg {
@@ -2834,6 +2868,13 @@ impl RexApp {
                     } else {
                         x += 1;
                     }
+                }
+            }
+            draw_images(false);
+            for (y, row) in fv.rows.iter().enumerate() {
+                let top = inner.top() + y as f32 * ch;
+                if top + ch > inner.bottom() + 0.5 {
+                    break;
                 }
                 // text, in runs of one colour; non-ASCII cells are placed one by one
                 let mut x = 0;
@@ -2867,6 +2908,7 @@ impl RexApp {
                     }
                 }
             }
+            draw_images(true);
             if let Some((cx, cy, block)) = fv.cursor {
                 let cr = Rect::from_min_size(pos2(inner.left() + cx as f32 * cw, inner.top() + cy as f32 * ch), vec2(cw, ch));
                 let ccol = fv.cursor_color.map(c32).unwrap_or(th.cursor);
@@ -3463,7 +3505,22 @@ impl eframe::App for RexApp {
         let mut exited = Vec::new();
         let current_win: Option<u64> = self.window().map(|w| w.id);
         let mut became_unread = Vec::new();
+        // Panes on screen while the window has focus are watched; output anywhere else is activity.
+        let mut on_screen = Vec::new();
+        if ctx.input(|i| i.focused) {
+            if let Some(w) = self.window() {
+                if w.zoomed {
+                    on_screen.push(w.focused);
+                } else {
+                    w.root.leaves(&mut on_screen);
+                    for f in w.floats.iter().filter(|f| !f.minimized) {
+                        f.root.leaves(&mut on_screen);
+                    }
+                }
+            }
+        }
         for (id, t) in self.terms.iter_mut() {
+            t.watched = on_screen.contains(id);
             if t.pump(now) && t.exited {
                 exited.push(*id);
             }

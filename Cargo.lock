@@ -987,6 +987,7 @@ dependencies = [
  "dirs",
  "ghostty-vt-sys",
  "int-enum",
+ "png",
 ]
 
 [[package]]

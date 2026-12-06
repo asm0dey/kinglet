@@ -22,6 +22,11 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 /// bracketed paste, application cursor/keypad, synchronized output off; cursor shown, default shape.
 pub const INPUT_MODES_RESET: &[u8] = b"\x1b[?1049l\x1b[=0;1u\x1b[>4m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?1l\x1b>\x1b[?2026l\x1b[?25h\x1b[0 q";
 
+/// A command that ran at least this long stays in Activity as done or failed (estimated).
+pub const LONG_COMMAND_S: f64 = 5.0;
+/// A background pane counts as working while it printed within this many seconds (estimated).
+pub const OUTPUT_QUIET_S: f64 = 3.0;
+
 pub const SCROLLBACK_BYTES: usize = 10_000_000; // Ghostty's default scrollback-limit
 
 /// What the side scanner found in the output stream that libghostty doesn't report.
@@ -30,6 +35,10 @@ enum Found {
     Status(String),
     Resume(String),
     PromptStart,
+    /// OSC 133;C: the shell started a command.
+    CommandStart,
+    /// OSC 133;D[;code]: the command finished.
+    CommandEnd(Option<i32>),
     FullReset,
 }
 
@@ -106,6 +115,10 @@ impl Scanner {
             out.push(Found::Resume(body.to_string()));
         } else if s == "133;A" || s.starts_with("133;A;") {
             out.push(Found::PromptStart);
+        } else if s == "133;C" || s.starts_with("133;C;") {
+            out.push(Found::CommandStart);
+        } else if let Some(rest) = s.strip_prefix("133;D") {
+            out.push(Found::CommandEnd(rest.strip_prefix(';').and_then(|r| r.split(';').next()).and_then(|c| c.parse().ok())));
         }
     }
 }
@@ -138,7 +151,25 @@ pub struct CellView {
     pub strike: bool,
 }
 
+/// One image placement (Kitty graphics protocol) to draw over the grid.
+pub struct ImageView {
+    /// (image id, generation): changes whenever the pixels do.
+    pub key: (u32, u64),
+    /// RGBA pixels and size, sent only when the app doesn't have this image yet.
+    pub pixels: Option<(usize, usize, Vec<u8>)>,
+    pub size: (u32, u32),
+    pub above_text: bool,
+    pub z: i32,
+    pub col: i32,
+    pub row: i32,
+    /// Offset into the top-left cell, drawn size, and the part of the image shown, in pixels.
+    pub offset: (u32, u32),
+    pub draw: (u32, u32),
+    pub source: (u32, u32, u32, u32),
+}
+
 pub struct FrameView {
+    pub images: Vec<ImageView>,
     pub rows: Vec<Vec<CellView>>,
     pub bg: RgbColor,
     pub cursor: Option<(u16, u16, bool)>, // x, y, block style
@@ -149,6 +180,7 @@ pub struct Term {
     vt: Terminal,
     render: RenderState,
     rows_it: RowIterator,
+    images_it: ghostty_vt::render::ImageIterator,
     cells_it: CellIterator,
     keys: key::Encoder,
     search: Option<ghostty_vt::search::Search>,
@@ -179,6 +211,13 @@ pub struct Term {
     at_prompt: Option<Vec<u8>>,
     /// When the first output arrived, for shells that don't mark their prompt.
     first_output: Option<f64>,
+    /// A program sent OSC 7501: OSC 9;4 progress isn't mapped any more (spec), until a reset.
+    seen_7501: bool,
+    /// When the running command started (OSC 133;C), for its duration.
+    command_started: Option<f64>,
+    last_output: f64,
+    /// The app says whether the person is looking at this pane; output elsewhere is activity.
+    pub watched: bool,
 }
 
 pub struct RexIo {
@@ -331,9 +370,10 @@ impl Term {
             Some(t) => t,
             None => Terminal::new(TerminalOptions { cols, rows, max_scrollback: SCROLLBACK_BYTES }).map_err(ioe)?,
         };
+        // Matches cell_px below until the first draw gives the real cell size.
+        let _ = vt.resize(cols, rows, 8, 16);
         if restored_any && !reattached {
             // The restored screen ends where the old shell was; the new shell starts below it.
-            let _ = vt.resize(cols, rows, 8, 16);
             vt.vt_write(b"\x1b[0m\r\n");
             // A new process starts with default input modes; the snapshot may hold the old
             // program's (Kitty keyboard, mouse, bracketed paste...), which would garble keys for
@@ -342,6 +382,7 @@ impl Term {
             let _ = vt.events().count();
         }
         apply_theme(&mut vt, s.theme);
+        enable_images(&mut vt);
 
         // The resume command is typed at the shell's first prompt (spec: after its startup files).
         let at_prompt = s.resume.filter(|_| !remote && !reattached).and_then(|rec| resume::resume_line(rec, &shell)).map(String::into_bytes);
@@ -371,6 +412,7 @@ impl Term {
             vt,
             render: RenderState::new().map_err(ioe)?,
             rows_it: RowIterator::new().map_err(ioe)?,
+            images_it: ghostty_vt::render::ImageIterator::new().map_err(ioe)?,
             cells_it: CellIterator::new().map_err(ioe)?,
             keys,
             search: None,
@@ -398,13 +440,19 @@ impl Term {
             rex: None,
             at_prompt,
             first_output: None,
+            seen_7501: false,
+            command_started: None,
+            last_output: 0.0,
+            watched: false,
         })
     }
 
     /// A pane showing a block of a Rex server, fed by its terminal data stream.
     pub fn rex(ctl: std::sync::Arc<crate::rex::Control>, session: String, block: String, mut conn: crate::rex::DataConn, theme: &Theme) -> std::io::Result<Term> {
         let mut vt = Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: SCROLLBACK_BYTES }).map_err(ioe)?;
+        let _ = vt.resize(80, 24, 8, 16);
         apply_theme(&mut vt, theme);
+        enable_images(&mut vt);
         let (tx, rx) = std::sync::mpsc::channel();
         let data = std::mem::replace(&mut conn.rx, std::sync::mpsc::channel().1);
         // Bytes keep coming until the stream ends; the channel closing marks the end.
@@ -421,6 +469,7 @@ impl Term {
             vt,
             render: RenderState::new().map_err(ioe)?,
             rows_it: RowIterator::new().map_err(ioe)?,
+            images_it: ghostty_vt::render::ImageIterator::new().map_err(ioe)?,
             cells_it: CellIterator::new().map_err(ioe)?,
             keys,
             search: None,
@@ -447,6 +496,10 @@ impl Term {
             resume_times: HashMap::new(),
             at_prompt: None,
             first_output: None,
+            seen_7501: false,
+            command_started: None,
+            last_output: 0.0,
+            watched: false,
             rex: Some(RexIo { ctl, session, block, conn, snap: Some(Vec::new()), apc: crate::rex::ApcScanner::default() }),
         })
     }
@@ -467,6 +520,7 @@ impl Term {
             let rest = buf[off..].to_vec();
             if let Some(mut t) = dec.into_terminal() {
                 let _ = t.events().count();
+                enable_images(&mut t);
                 std::mem::swap(&mut self.vt, &mut t);
                 self.search = None;
             }
@@ -513,6 +567,7 @@ impl Term {
                 Ok(bytes) => {
                     any = true;
                     self.first_output.get_or_insert(now);
+                    self.last_output = now;
                     let bytes = self.rex_bytes(bytes);
                     self.scanner.feed(&bytes, &mut found);
                     self.vt.vt_write(&bytes);
@@ -528,11 +583,54 @@ impl Term {
                 }
             }
         }
+        // Anything printing in a pane nobody is looking at is alive: show it as working.
+        let busy = self.status.map.values().any(|r| matches!(r.state, status::State::Working | status::State::Blocked));
+        if any && !self.watched && !busy && !self.exited {
+            self.status_seq += 1;
+            let record = status::Record { state: status::State::Working, kind: None, progress: None, app: None, title: None, msg: Some("Printing output".into()), seq: self.status_seq };
+            if !self.status.map.contains_key("output") {
+                self.status_changed_at = now;
+            }
+            self.status.apply(status::Report::Set { id: "output".into(), record });
+        }
+        if self.status.map.contains_key("output") && (now - self.last_output > OUTPUT_QUIET_S || self.watched) {
+            self.status.apply(status::Report::Clear { id: "output".into() });
+        }
         let mut replies = Vec::new();
         for ev in self.vt.events() {
             match ev {
                 ghostty_vt::Event::PtyWrite(b) => replies.extend(b),
                 ghostty_vt::Event::TitleChanged(t) => self.title = t.chars().filter(|c| !c.is_control()).collect(),
+                // OSC 9;4 progress, which many tools send (Claude Code among them), becomes the
+                // root status record, as the Program Status spec allows, until OSC 7501 is seen.
+                ghostty_vt::Event::ProgressReport { state, progress } if !self.seen_7501 => {
+                    use ghostty_vt::terminal::ProgressState as P;
+                    self.status_seq += 1;
+                    let st = match state {
+                        P::Remove => None,
+                        P::Set | P::Indeterminate => Some(status::State::Working),
+                        P::Pause => Some(status::State::Blocked),
+                        P::Error => Some(status::State::Error),
+                    };
+                    let report = match st {
+                        None => status::Report::Clear { id: String::new() },
+                        Some(state) => status::Report::Set {
+                            id: String::new(),
+                            record: status::Record { state, kind: None, progress: if matches!(state, status::State::Working) { progress } else { None }, app: None, title: None, msg: None, seq: self.status_seq },
+                        },
+                    };
+                    self.status.apply(report);
+                    self.status_changed_at = now;
+                }
+                // A desktop notification (OSC 9, OSC 777) means the program wants a look: it
+                // shows as done until the pane gets a key.
+                ghostty_vt::Event::DesktopNotification { title, body } => {
+                    self.status_seq += 1;
+                    let clean = |t: String| Some(t.chars().filter(|c| !c.is_control()).take(200).collect::<String>()).filter(|t: &String| !t.is_empty());
+                    let record = status::Record { state: status::State::Done, kind: None, progress: None, app: None, title: clean(title), msg: clean(body), seq: self.status_seq };
+                    self.status.apply(status::Report::Set { id: "notification".into(), record });
+                    self.status_changed_at = now;
+                }
                 ghostty_vt::Event::PwdChanged(p) => {
                     let p = p.strip_prefix("file://").map(|r| r.find('/').map(|i| percent_decode(&r[i..])).unwrap_or_default()).unwrap_or(p);
                     if !p.is_empty() {
@@ -555,6 +653,7 @@ impl Term {
     fn handle(&mut self, f: Found, now: f64, replies: &mut Vec<u8>) {
         match f {
             Found::Status(body) => {
+                self.seen_7501 = true;
                 self.status_seq += 1;
                 match status::parse(&body, self.status_seq) {
                     Some(status::Report::Query) => replies.extend_from_slice(status::FEATURE_REPLY),
@@ -596,7 +695,34 @@ impl Term {
                     let _ = self.writer.write_all(&b);
                 }
             }
-            Found::FullReset => self.status.reset(),
+            Found::CommandStart => {
+                self.command_started = Some(now);
+                self.status_seq += 1;
+                let title = Some(self.title.clone()).filter(|t| !t.trim().is_empty());
+                let record = status::Record { state: status::State::Working, kind: None, progress: None, app: None, title, msg: Some("Running".into()), seq: self.status_seq };
+                self.status.apply(status::Report::Set { id: "command".into(), record });
+                self.status.apply(status::Report::Clear { id: "output".into() });
+                self.status_changed_at = now;
+            }
+            Found::CommandEnd(code) => {
+                let took = self.command_started.take().map(|t| now - t).unwrap_or(0.0);
+                let title = self.status.map.get("command").and_then(|r| r.title.clone());
+                self.status.apply(status::Report::Clear { id: "command".into() });
+                if took >= LONG_COMMAND_S {
+                    self.status_seq += 1;
+                    let (state, msg) = match code {
+                        Some(c) if c != 0 => (status::State::Error, format!("Failed (exit {c}) after {}", human(took))),
+                        _ => (status::State::Done, format!("Finished after {}", human(took))),
+                    };
+                    let record = status::Record { state, kind: None, progress: None, app: None, title, msg: Some(msg), seq: self.status_seq };
+                    self.status.apply(status::Report::Set { id: "command".into(), record });
+                    self.status_changed_at = now;
+                }
+            }
+            Found::FullReset => {
+                self.status.reset();
+                self.seen_7501 = false;
+            }
         }
     }
 
@@ -642,14 +768,18 @@ impl Term {
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16, cell_w: u32, cell_h: u32) {
-        self.cell_px = (cell_w.max(1), cell_h.max(1));
+        let (cell_w, cell_h) = (cell_w.max(1), cell_h.max(1));
         let (rows, cols) = (rows.max(2), cols.max(2));
-        if (rows, cols) == self.size {
+        // The cell size matters too: images are sized in pixels.
+        if (rows, cols) == self.size && (cell_w, cell_h) == self.cell_px {
             return;
         }
+        self.cell_px = (cell_w, cell_h);
         self.size = (rows, cols);
         if let Some(m) = &self.master {
-            let _ = m.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+            // Pixel sizes let image programs (kitten icat, chafa, timg) fit pictures to the pane.
+            let (pw, ph) = ((cols as u32 * cell_w).min(65535) as u16, (rows as u32 * cell_h).min(65535) as u16);
+            let _ = m.resize(PtySize { rows, cols, pixel_width: pw, pixel_height: ph });
         }
         if let Some(c) = &mut self.held {
             c.resize(rows, cols);
@@ -827,9 +957,11 @@ impl Term {
         ghostty_vt::snapshot::encode(&self.vt).ok().map(|b| b.to_vec())
     }
 
-    pub fn frame(&mut self) -> FrameView {
+    /// What to draw. `has_image` says which images the app already holds, so their pixels
+    /// aren't converted and sent again.
+    pub fn frame(&mut self, has_image: impl Fn((u32, u64)) -> bool) -> FrameView {
         let mut rows = Vec::new();
-        let mut out = FrameView { rows: Vec::new(), bg: RgbColor { r: 0, g: 0, b: 0 }, cursor: None, cursor_color: None };
+        let mut out = FrameView { images: Vec::new(), rows: Vec::new(), bg: RgbColor { r: 0, g: 0, b: 0 }, cursor: None, cursor_color: None };
         let Ok(snap) = self.render.update(&self.vt) else { return out };
         let colors = snap.colors().ok();
         let (dfg, dbg) = colors.as_ref().map(|c| (c.foreground, c.background)).unwrap_or((RgbColor { r: 220, g: 220, b: 220 }, out.bg));
@@ -880,6 +1012,35 @@ impl Term {
                 rows.push(line);
             }
         }
+        // Kitty graphics placements in view.
+        if let (Ok(mut it), Ok(gfx)) = (self.images_it.update(&snap), self.vt.kitty_graphics()) {
+            use ghostty_vt::render::ImageLayer;
+            while let Some(Ok(p)) = it.next() {
+                let Some(img) = gfx.image(p.image_id) else { continue };
+                let (w, h) = (img.width().unwrap_or(0), img.height().unwrap_or(0));
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                let key = (p.image_id, p.image_generation);
+                let pixels = if has_image(key) { None } else { to_rgba(&img, w as usize, h as usize).map(|px| (w as usize, h as usize, px)) };
+                if pixels.is_none() && !has_image(key) {
+                    continue; // still arriving, or a format we can't read
+                }
+                out.images.push(ImageView {
+                    key,
+                    pixels,
+                    size: (w, h),
+                    above_text: matches!(p.layer, ImageLayer::AboveText),
+                    z: p.z,
+                    col: p.viewport_col,
+                    row: p.viewport_row,
+                    offset: (p.cell_offset_x, p.cell_offset_y),
+                    draw: (p.pixel_width, p.pixel_height),
+                    source: (p.source_x, p.source_y, p.source_width, p.source_height),
+                });
+            }
+            out.images.sort_by_key(|i| (i.above_text, i.z));
+        }
         let _ = snap.clean();
         out.rows = rows;
         out
@@ -920,6 +1081,38 @@ impl Term {
 thread_local! {
     static SEL: std::cell::Cell<RgbColor> = const { std::cell::Cell::new(RgbColor { r: 60, g: 80, b: 110 }) };
 }
+/// Turns on what image programs use: PNG data (decoded with the png crate) and the temporary
+/// file and shared memory media that `kitten icat` prefers. Reading arbitrary files stays off.
+fn enable_images(vt: &mut Terminal) {
+    let _ = vt.set_kitty_image_temp_file_dir(Some(&std::env::temp_dir().to_string_lossy()));
+    let _ = vt.set_kitty_image_from_shared_mem_allowed(true);
+}
+
+/// Installs the PNG decoder for the Kitty graphics protocol (once per thread).
+pub fn install_png_decoder() {
+    let _ = ghostty_vt::kitty::graphics::set_png_decoder(Some(Box::new(ghostty_vt::kitty::graphics::RustPngDecoder::new())));
+}
+
+/// An image's pixels as RGBA, whatever format it was stored in.
+fn to_rgba(img: &ghostty_vt::kitty::graphics::Image<'_>, w: usize, h: usize) -> Option<Vec<u8>> {
+    use ghostty_vt::kitty::graphics::ImageFormat as F;
+    let data = img.data().ok()?;
+    let n = w * h;
+    let out: Vec<u8> = match img.format().ok()? {
+        F::Rgba | F::Png if data.len() >= n * 4 => data[..n * 4].to_vec(),
+        F::Rgb if data.len() >= n * 3 => data[..n * 3].chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
+        F::GrayAlpha if data.len() >= n * 2 => data[..n * 2].chunks(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
+        F::Gray if data.len() >= n => data[..n].iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        _ => return None,
+    };
+    Some(out)
+}
+
+fn human(secs: f64) -> String {
+    let s = secs.round() as u64;
+    if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m {}s", s / 60, s % 60) } else { format!("{}h {}m", s / 3600, s % 3600 / 60) }
+}
+
 fn self_sel() -> RgbColor {
     SEL.with(|c| c.get())
 }
@@ -1150,5 +1343,116 @@ mod wheel_tests {
         let mut out = Vec::new();
         enc.encode_to_vec(&ev, &mut out).unwrap();
         assert_eq!(out, b"\x1b[<64;2;2M"); // wheel up at column 2, row 2
+    }
+}
+
+#[cfg(test)]
+mod activity_and_image_tests {
+    use super::*;
+    use base64::Engine;
+
+    #[test]
+    fn command_marks() {
+        let mut s = Scanner::default();
+        let mut out = Vec::new();
+        s.feed(b"\x1b]133;C\x07ls\x1b]133;D;2\x07\x1b]133;D\x07", &mut out);
+        assert!(matches!(out[0], Found::CommandStart));
+        assert!(matches!(out[1], Found::CommandEnd(Some(2))));
+        assert!(matches!(out[2], Found::CommandEnd(None)));
+    }
+
+    fn placements(vt: &Terminal) -> Vec<(u32, usize, ghostty_vt::kitty::graphics::ImageFormat)> {
+        let mut rs = RenderState::new().unwrap();
+        let mut it = ghostty_vt::render::ImageIterator::new().unwrap();
+        let snap = rs.update(vt).unwrap();
+        let gfx = vt.kitty_graphics().unwrap();
+        let mut out = Vec::new();
+        let mut iter = it.update(&snap).unwrap();
+        while let Some(Ok(p)) = iter.next() {
+            let img = gfx.image(p.image_id).unwrap();
+            out.push((p.image_id, img.data().unwrap().len(), img.format().unwrap()));
+        }
+        out
+    }
+
+    #[test]
+    fn kitty_images_are_placed() {
+        let mut vt = Terminal::new(TerminalOptions { cols: 40, rows: 10, max_scrollback: 1000 }).unwrap();
+        vt.resize(40, 10, 8, 16).unwrap();
+        enable_images(&mut vt);
+        // A 2x2 RGBA image sent and shown at the cursor (a=T), as `kitten icat` does.
+        let px = base64::engine::general_purpose::STANDARD.encode([255u8; 16]);
+        vt.vt_write(format!("\x1b_Gf=32,s=2,v=2,a=T,i=7;{px}\x1b\\").as_bytes());
+        let p = placements(&vt);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].0, 7);
+        assert_eq!(p[0].1, 16);
+        // PNG (f=100) is decoded with the png crate.
+        install_png_decoder();
+        let mut png = Vec::new();
+        image::write_buffer_with_format(&mut std::io::Cursor::new(&mut png), &[10u8; 16], 2, 2, image::ColorType::Rgba8, image::ImageFormat::Png).unwrap();
+        let b = base64::engine::general_purpose::STANDARD.encode(&png);
+        vt.vt_write(format!("\x1b_Gf=100,a=T,i=8;{b}\x1b\\").as_bytes());
+        let p = placements(&vt);
+        let png_img = p.iter().find(|x| x.0 == 8).expect("png placed");
+        assert_eq!(png_img.1, 16, "decoded to 2x2 RGBA");
+    }
+
+    #[test]
+    fn kitty_image_from_temp_file() {
+        let mut vt = Terminal::new(TerminalOptions { cols: 40, rows: 10, max_scrollback: 1000 }).unwrap();
+        vt.resize(40, 10, 8, 16).unwrap();
+        enable_images(&mut vt);
+        install_png_decoder();
+        // What `kitten icat` does: a PNG in a temporary file, shown over 16x7 cells.
+        let f = std::env::temp_dir().join(format!("tty-graphics-protocol-test-{}.png", std::process::id()));
+        std::fs::write(&f, include_bytes!("../assets/kinglet.png")).unwrap();
+        let path = base64::engine::general_purpose::STANDARD.encode(f.to_string_lossy().as_bytes());
+        vt.vt_write(format!("\x1b_Gf=100,a=T,t=t,c=16,r=7;{path}\x1b\\").as_bytes());
+        let p = placements(&vt);
+        assert_eq!(p.len(), 1, "placed");
+        assert!(p[0].1 > 0, "decoded");
+        assert!(!f.exists(), "temporary file removed after reading");
+    }
+
+    #[test]
+    fn kitty_image_through_a_pane() {
+        install_png_decoder();
+        let theme = crate::theme::all().remove(0);
+        let f = std::env::temp_dir().join(format!("tty-graphics-protocol-pane-{}.png", std::process::id()));
+        std::fs::write(&f, include_bytes!("../assets/kinglet.png")).unwrap();
+        let path = base64::engine::general_purpose::STANDARD.encode(f.to_string_lossy().as_bytes());
+        let cmd = format!("printf '\\033_Gf=100,a=T,t=t,c=16,r=7;{path}\\033\\\\'; sleep 2");
+        let mut t = Term::spawn(Spawn { id: 1, cwd: "/", rows: 24, cols: 80, command: Some(&cmd), ssh: None, hold: false, snapshot: None, resume: None, theme: &theme, ctx: egui::Context::default() }).unwrap();
+        let start = std::time::Instant::now();
+        let mut n = 0;
+        while start.elapsed() < std::time::Duration::from_secs(3) && n == 0 {
+            t.pump(start.elapsed().as_secs_f64());
+            n = t.frame(|_| false).images.len();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(n, 1, "the pane shows the image");
+    }
+
+    #[test]
+    fn progress_and_notifications_show_as_activity() {
+        let theme = crate::theme::all().remove(0);
+        let cmd = r"printf '\033]9;4;1;40\007'; sleep 0.3; printf '\033]9;Build finished\007'; sleep 2";
+        let mut t = Term::spawn(Spawn { id: 1, cwd: "/", rows: 24, cols: 80, command: Some(cmd), ssh: None, hold: false, snapshot: None, resume: None, theme: &theme, ctx: egui::Context::default() }).unwrap();
+        let start = std::time::Instant::now();
+        let mut saw_progress = false;
+        let mut saw_note = false;
+        while start.elapsed() < std::time::Duration::from_secs(4) && !(saw_progress && saw_note) {
+            t.pump(start.elapsed().as_secs_f64());
+            if let Some(r) = t.status.map.get("") {
+                saw_progress |= r.state == status::State::Working && r.progress == Some(40);
+            }
+            if let Some(r) = t.status.map.get("notification") {
+                saw_note |= r.state == status::State::Done && r.msg.as_deref() == Some("Build finished");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(saw_progress, "OSC 9;4 progress became a working record");
+        assert!(saw_note, "a notification became a done record");
     }
 }

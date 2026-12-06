@@ -36,6 +36,11 @@ close the window.
 - **Program status** ([OSC 7501](https://www.superlogical.com/rex/docs/build/program-status)):
   tools that report working, waiting on you, done or failed show it on their tab, their
   session, and the Activity panel.
+- **Activity for everything else**: progress bars (OSC 9;4, used by Claude Code, systemd and
+  others), desktop notifications (OSC 9 / 777), any command that runs longer than 5 seconds
+  (through shell integration), and output in a pane you aren't looking at all show up too.
+- **Images** with the Kitty graphics protocol: `kitten icat`, `chafa -f kitty`, `timg -pk`,
+  yazi, Neovim image plugins and the like. Sixel and iTerm2 images aren't supported.
 - **Program resume** ([OSC 7577](https://www.superlogical.com/rex/docs/build/program-resume)):
   programs that report how to restart, such as editors and coding agents, come back after a
   restart.
