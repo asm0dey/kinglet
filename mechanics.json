@@ -244,6 +244,46 @@
    "value": 32,
    "unit": "bytes",
    "source": "function 0x101c7ee3a"
+  },
+  {
+   "name": "floating pane default bounds",
+   "group": "view",
+   "value": "0.2,0.15,0.6,0.65",
+   "estimated": true
+  },
+  {
+   "name": "rex api revision",
+   "group": "rex protocol",
+   "value": 31,
+   "source": "server /llms.txt: describes API revision 31"
+  },
+  {
+   "name": "reconnect backoff",
+   "group": "rex protocol",
+   "value": "1,2,4,8,15,30,30",
+   "unit": "s",
+   "estimated": true
+  },
+  {
+   "name": "data HELLO size",
+   "group": "rex protocol",
+   "value": 17,
+   "unit": "bytes",
+   "source": "server /llms.txt Handshake Messages"
+  },
+  {
+   "name": "data RESUME size",
+   "group": "rex protocol",
+   "value": 25,
+   "unit": "bytes",
+   "source": "server /llms.txt Handshake Messages"
+  },
+  {
+   "name": "keeper backlog",
+   "group": "session restore",
+   "value": 4194304,
+   "unit": "bytes",
+   "estimated": true
   }
  ]
 }

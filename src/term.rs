@@ -731,6 +731,17 @@ impl Term {
         }
     }
 
+    /// Selects the word (double click) or line (triple click) at viewport cell (x, y), the way
+    /// Ghostty does. Returns the selected text, for copy-on-select.
+    pub fn select_at(&mut self, x: u16, y: u32, line: bool) -> Option<String> {
+        use ghostty_vt::selection::{SelectLineOptions, SelectWordOptions};
+        let r = self.vt.grid_ref(Point::Viewport(PointCoordinate { x, y })).ok()?;
+        let sel = if line { self.vt.select_line(SelectLineOptions::new(r)) } else { self.vt.select_word(SelectWordOptions::new(r)) };
+        let sel = sel.ok()??;
+        self.vt.set_selection(Some(&sel)).ok()?;
+        self.selected_text()
+    }
+
     pub fn select_all(&mut self) {
         if let Ok(Some(sel)) = self.vt.select_all() {
             let _ = self.vt.set_selection(Some(&sel));
@@ -1061,6 +1072,22 @@ mod tests {
 #[cfg(test)]
 mod wheel_tests {
     use super::*;
+
+    #[test]
+    fn word_and_line_selection() {
+        use ghostty_vt::selection::{FormatOptions, SelectLineOptions, SelectWordOptions};
+        let vt = Terminal::new(TerminalOptions { cols: 40, rows: 3, max_scrollback: 1000 }).unwrap();
+        let mut vt = vt;
+        vt.vt_write(b"cargo build --release");
+        let text = |vt: &Terminal| String::from_utf8_lossy(&vt.format_selection_alloc(FormatOptions::new().with_trim(true)).unwrap().unwrap()).into_owned();
+        let at = |x| vt.grid_ref(Point::Viewport(PointCoordinate { x, y: 0 })).unwrap();
+        let w = vt.select_word(SelectWordOptions::new(at(8))).unwrap().unwrap();
+        vt.set_selection(Some(&w)).unwrap();
+        assert_eq!(text(&vt), "build");
+        let l = vt.select_line(SelectLineOptions::new(at(8))).unwrap().unwrap();
+        vt.set_selection(Some(&l)).unwrap();
+        assert_eq!(text(&vt), "cargo build --release");
+    }
 
     #[test]
     fn restart_resets_kitty_keyboard() {

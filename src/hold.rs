@@ -14,7 +14,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const BACKLOG_MAX: usize = 4 << 20; // output kept for a detached pane
+pub const BACKLOG_MAX: usize = 4 << 20; // output kept for a detached pane
 
 /// What the keeper starts. Plain text, because CommandBuilder's environment can't be JSON.
 #[derive(serde::Serialize, serde::Deserialize)]

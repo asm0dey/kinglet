@@ -440,6 +440,21 @@ impl Drop for DataConn {
     }
 }
 
+/// HELLO: `0x01`, then the 16 ticket bytes (17 bytes).
+pub fn hello_msg(ticket: &[u8]) -> Vec<u8> {
+    let mut m = vec![0x01];
+    m.extend_from_slice(ticket);
+    m
+}
+
+/// RESUME: `0x02`, the 16-byte reconnect token, then the stream bytes received as u64 LE (25 bytes).
+pub fn resume_msg(token: &[u8; 16], received: u64) -> Vec<u8> {
+    let mut m = vec![0x02];
+    m.extend_from_slice(token);
+    m.extend_from_slice(&received.to_le_bytes());
+    m
+}
+
 pub fn reject_reason(code: u8) -> &'static str {
     match code {
         0x01 => "unknown or used ticket",
@@ -461,9 +476,7 @@ pub fn open_terminal(target: &Target, ticket: &str, wake: impl Fn() + Send + 'st
         return Err(std::io::Error::other("bad ticket"));
     }
     let (mut r, w, child) = ws_connect(target, "/api/data", "rex.data.terminal.v1")?;
-    let mut hello = vec![0x01];
-    hello.extend_from_slice(&t);
-    w.send(2, &hello)?;
+    w.send(2, &hello_msg(&t))?;
     let welcome = match r.next()? {
         Msg::Binary(b) => b,
         Msg::Close(c, why) => return Err(std::io::Error::other(format!("data connection closed ({c} {why})"))),
@@ -520,10 +533,7 @@ pub fn open_terminal(target: &Target, ticket: &str, wake: impl Fn() + Send + 'st
                 std::thread::sleep(std::time::Duration::from_secs(backoff(attempt).min(5)));
                 attempt += 1;
                 let Ok((mut nr, nw, nchild)) = ws_connect(&target, "/api/data", "rex.data.terminal.v1") else { continue };
-                let mut m = vec![0x02];
-                m.extend_from_slice(&token);
-                m.extend_from_slice(&received.to_le_bytes());
-                if nw.send(2, &m).is_err() {
+                if nw.send(2, &resume_msg(&token, received)).is_err() {
                     continue;
                 }
                 match nr.next() {

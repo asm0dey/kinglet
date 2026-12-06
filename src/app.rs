@@ -219,6 +219,26 @@ const FONT_MIN: f32 = 8.0; // 0x101ded4b0, clamp in setter 0x100a4598e
 const FONT_MAX: f32 = 64.0; // 0x101ded5c0
 const SIDEBAR_W: f32 = 240.0; // 0x101deda98, default in 0x100a525fe
 const INACTIVE_OPACITY: f32 = 0.7; // 0x101ded5f0, default from 0x100a4efd3
+const OPACITY_MIN: f32 = 0.1; // 0x101ded548, clamp in setter 0x100a4ee18
+const OPACITY_MAX: f32 = 1.0; // 0x101ded4a8
+const FONT_STEP_SETTINGS: f32 = 0.5; // 0x101ded570 / 0x101ded728 in 0x100606bd2 / 0x100606cbd
+const FONT_STEP_KEYS: f32 = 1.0; // estimated: Ghostty's increase_font_size:1
+const SAVE_EVERY_S: f64 = 30.0; // estimated
+const RESUME_CHECK_S: f64 = 2.0; // estimated
+
+/// The font size the original keeps: clamped to 8…64, 12 when not a number (0x100a4598e).
+fn clamp_font(f: f32) -> f32 {
+    if f.is_finite() { f.clamp(FONT_MIN, FONT_MAX) } else { DEFAULT_FONT }
+}
+
+/// Inactive pane opacity: clamped to 0.1…1.0, 0.7 when not a number (0x100a4ee18).
+fn clamp_opacity(o: f32) -> f32 {
+    if o.is_finite() { o.clamp(OPACITY_MIN, OPACITY_MAX) } else { INACTIVE_OPACITY }
+}
+
+#[cfg(test)]
+#[path = "mechanics_check.rs"]
+mod mechanics_check;
 const HEADER_H: f32 = 22.0;
 const PAD: f32 = 6.0;
 const GAP: f32 = 4.0;
@@ -1922,8 +1942,8 @@ impl RexApp {
                     }
                 }
             }
-            "client.font.increase" => self.settings.font_size = (self.settings.font_size + 1.0).clamp(FONT_MIN, FONT_MAX),
-            "client.font.decrease" => self.settings.font_size = (self.settings.font_size - 1.0).clamp(FONT_MIN, FONT_MAX),
+            "client.font.increase" => self.settings.font_size = clamp_font(self.settings.font_size + FONT_STEP_KEYS),
+            "client.font.decrease" => self.settings.font_size = clamp_font(self.settings.font_size - FONT_STEP_KEYS),
             "client.font.reset" => self.settings.font_size = DEFAULT_FONT,
             "client.sidebar.toggle" => self.settings.sidebar = !self.settings.sidebar,
             "client.sidebar.activity.toggle" => self.settings.activity = !self.settings.activity,
@@ -2071,8 +2091,8 @@ impl RexApp {
         // Settings and saved hosts apply even when every session was on a Rex server.
         self.settings = st.settings;
         // Same clamps the original applies when it reads its settings (0x100a525fe, 0x100a4ee18).
-        self.settings.font_size = if self.settings.font_size.is_finite() { self.settings.font_size.clamp(FONT_MIN, FONT_MAX) } else { DEFAULT_FONT };
-        self.settings.inactive_opacity = if self.settings.inactive_opacity.is_finite() { self.settings.inactive_opacity.clamp(0.1, 1.0) } else { INACTIVE_OPACITY };
+        self.settings.font_size = clamp_font(self.settings.font_size);
+        self.settings.inactive_opacity = clamp_opacity(self.settings.inactive_opacity);
         self.next_id = self.next_id.max(st.next_id);
         self.select_rex = st.current_rex;
         if st.sessions.is_empty() {
@@ -2160,7 +2180,8 @@ impl RexApp {
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
-        let typing_in_field = ctx.memory(|m| m.focused().is_some());
+        // Only a text field counts; a focused button or pane must not swallow the keys.
+        let typing_in_field = ctx.text_edit_focused();
         let overlay_open = !matches!(self.overlay, Overlay::None);
         let mut skip_text = false;
         for ev in events {
@@ -2713,7 +2734,7 @@ impl RexApp {
             t.resize(rows, cols, cw as u32, ch as u32);
 
             // Mouse: focus, selection, scrolling.
-            let resp = ui.interact(rect, ui.scope_id().with(("pane", id)), Sense::click_and_drag());
+            let resp = ui.interact(rect, ui.scope_id().with(("pane", id)), Sense::CLICK | Sense::DRAG);
             let cell_at = |pp: Pos2| -> (u16, u32) {
                 let x = ((pp.x - inner.left()) / cw).floor().clamp(0.0, cols as f32 - 1.0) as u16;
                 let y = ((pp.y - inner.top()) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u32;
@@ -2738,6 +2759,16 @@ impl RexApp {
             }
             if resp.clicked() {
                 t.select(None, (0, 0));
+            }
+            // Double click selects a word, triple click a line.
+            if resp.double_clicked() || resp.triple_clicked() {
+                if let Some(pp) = resp.interact_pointer_pos() {
+                    let (x, y) = cell_at(pp);
+                    let text = t.select_at(x, y, resp.triple_clicked());
+                    if let (Some(text), true) = (text, self.settings.copy_on_select) {
+                        ctx.copy_text(text);
+                    }
+                }
             }
             if resp.middle_clicked() {
                 if let Some(text) = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()) {
@@ -3329,12 +3360,12 @@ impl RexApp {
                 ui.horizontal(|ui| {
                     let fs = &mut self.settings.font_size;
                     if ui.button("−").on_hover_text("Smaller (Ctrl+-)").clicked() {
-                        *fs = (*fs - 0.5).max(FONT_MIN);
+                        *fs = clamp_font(*fs - FONT_STEP_SETTINGS);
                     }
                     ui.add(egui::DragValue::new(fs).range(FONT_MIN..=FONT_MAX).speed(0.1).fixed_decimals(1).suffix(" pt"))
                         .on_hover_text("Click to type a size, or drag; arrow keys change it");
                     if ui.button("+").on_hover_text("Larger (Ctrl+=)").clicked() {
-                        *fs = (*fs + 0.5).min(FONT_MAX);
+                        *fs = clamp_font(*fs + FONT_STEP_SETTINGS);
                     }
                     if ui.button("Reset").on_hover_text("Ctrl+0").clicked() {
                         *fs = DEFAULT_FONT;
@@ -3354,7 +3385,7 @@ impl RexApp {
                 ui.checkbox(&mut self.settings.idle_in_activity, "");
                 ui.end_row();
                 ui.label("Inactive Pane Content Opacity");
-                ui.add(egui::Slider::new(&mut self.settings.inactive_opacity, 0.1..=1.0)); // clamp 0x101ded548..0x101ded4a8 in 0x100a4ee18
+                ui.add(egui::Slider::new(&mut self.settings.inactive_opacity, OPACITY_MIN..=OPACITY_MAX)); // clamp 0x101ded548..0x101ded4a8 in 0x100a4ee18
                 ui.end_row();
             });
             ui.add_space(6.0);
@@ -3468,18 +3499,29 @@ impl eframe::App for RexApp {
                 self.close_block(id);
             }
         }
-        if now - self.last_check > 2.0 {
+        if now - self.last_check > RESUME_CHECK_S {
             self.last_check = now;
             for t in self.terms.values_mut() {
                 t.check_resume_owner();
             }
         }
-        if self.persist && now - self.last_save > 30.0 {
+        if self.persist && now - self.last_save > SAVE_EVERY_S {
             self.last_save = now;
             self.save();
         }
 
         self.style_ui(&ctx);
+        let terminal_has_keys = matches!(self.overlay, Overlay::None) && !self.settings_open && !self.shortcuts_open && !ctx.text_edit_focused();
+        if terminal_has_keys {
+            // egui moves focus between its widgets on Tab, Shift+Tab and arrows; here they
+            // are the shell's (completion, history), so no widget takes focus from them.
+            ctx.memory_mut(|m| {
+                m.move_focus(egui::FocusDirection::None);
+                if let Some(f) = m.focused() {
+                    m.surrender_focus(f);
+                }
+            });
+        }
         self.handle_keys(&ctx);
         let th = self.theme().clone();
         let title = self.session().map(|s| format!("{} — Kinglet", s.name)).unwrap_or_else(|| "Kinglet".into());
