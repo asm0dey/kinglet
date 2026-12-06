@@ -2134,7 +2134,7 @@ impl RexApp {
             format!(" clear; echo '{msg}'; printf '\\033]7501;state={state}:app={app}:msg={m}{extra}\\033\\\\'; sleep 600\r")
         };
         if let Some(p) = self.pending.get_mut(&f) {
-            p.typed = Some(" clear; ls -la --color=always ~ | head -n 30\r".into());
+            p.typed = Some(" clear; ls -p --color=always ~ ~/projects\r".into());
         }
         let fl = self.new_block(home.clone());
         if let Some(p) = self.pending.get_mut(&fl) {
@@ -2935,7 +2935,7 @@ impl RexApp {
             t.nudge_redraw();
         }
         if let Some(typed) = pend.typed {
-            t.write(typed.as_bytes());
+            t.type_at_prompt(typed.as_bytes());
         }
         self.terms.insert(id, t);
         Ok(())

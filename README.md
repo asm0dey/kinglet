@@ -1,72 +1,125 @@
-<p align="center"><img src="assets/kinglet.svg" width="128" alt="Kinglet logo"></p>
+<p align="center"><img src="assets/kinglet.svg" width="112" alt="Kinglet logo"></p>
 
-# Kinglet
+<h1 align="center">Kinglet</h1>
 
-A Linux client for [Rex](https://www.superlogical.com/rex/docs) terminal servers, built on
-[libghostty](https://ghostty.org).
+<p align="center">A Linux client for <a href="https://www.superlogical.com/rex/docs">Rex</a> terminal servers, built on <a href="https://ghostty.org">libghostty</a>.</p>
 
-Rex keeps your terminals running on a server: on this machine, a dev box, or a homelab.
-Kinglet connects to those servers, shows their sessions, tabs and panes, and lets you work in
-them, the way Rex for Mac does. It also works on its own as a terminal with sessions and splits.
+<p align="center"><img src="docs/screenshot.png" alt="Kinglet with sessions in the sidebar, a split window with a floating pane, and the Activity panel showing programs that are working, waiting and done"></p>
 
-> Kinglet is an independent project. It is not made by or affiliated with Superlogical, the
-> makers of Rex. "Rex" is their name for their product.
+Rex keeps your terminals running on a server: your laptop, a dev box, a homelab. Clients come
+and go; the sessions stay. Rex ships clients for macOS and iOS. **Kinglet is a client for Linux.**
+It connects to Rex servers, shows their sessions, tabs and panes, and lets you work in them. It
+also works on its own, as a terminal with sessions, splits and tabs that keep running when you
+close the window.
 
-## What it does
+> Kinglet is an independent project. It isn't made by or affiliated with Superlogical, the
+> makers of Rex.
 
-- **Rex client.** Connects to Rex servers over SSH (`rex __internal dial-stdio`, your own keys
-  and `~/.ssh/config`) or the local socket, using the server's documented API (revision 31):
-  sessions, windows, splits, floating panes, focus, renames and undo close all live on the server.
-- **Plugins.** Key bindings and actions from the server's `init.lua` work: keys bound to Lua
-  functions go through `client.key`, actions show in the command palette, and `rex.ui.input` /
-  `rex.ui.pick` prompts appear in the app.
-- **Reconnects** on its own after a dropped connection, and resumes each terminal stream
-  exactly where it stopped.
-- **libghostty terminal**: Kitty keyboard protocol, mouse reporting, bracketed paste,
-  scrollback, search, selection, Ghostty shell integration.
+## Features
+
+**A real Rex client**
+- Connects over SSH with your own `ssh`, keys, agent and `~/.ssh/config`, or to a Rex server on
+  this machine. It speaks the server's documented API (revision 31).
+- Sessions, tabs, splits and floating panes live on the server, so every Rex client sees the
+  same thing. Splitting, new tabs, closing (with undo), focus and renames all go to the server.
+- **Plugins**: key bindings and actions from the server's `init.lua` work. Keys bound to Lua
+  functions run them, key sequences such as `ctrl+b>c` included. Your actions appear in the
+  command palette, and `rex.ui.input` / `rex.ui.pick` questions show up in the app.
+- **Reconnects** on its own when the network drops, and each terminal picks up exactly where
+  it stopped.
+- Remembers your hosts and reopens their sessions when it starts.
+
+**A good terminal**
+- libghostty, Ghostty's terminal core: Kitty keyboard protocol, mouse reporting, bracketed
+  paste, scrollback, search, Ghostty's shell integration for bash, zsh and fish.
+- Double click selects a word, triple click a line; the system font picker includes Nerd Fonts.
 - **Program status** ([OSC 7501](https://www.superlogical.com/rex/docs/build/program-status)):
-  working, waiting on you, done or failed, on tabs, sessions and the Activity sidebar.
-- **Program resume** ([OSC 7577](https://www.superlogical.com/rex/docs/build/program-resume)).
-- **Local sessions** keep running when the window closes, like `screen`; SSH hosts without Rex
-  get plain SSH sessions (kept alive with `dtach` when the host has it).
-- Command palette, keyboard shortcuts window (F1), themes, font picker.
+  tools that report working, waiting on you, done or failed show it on their tab, their
+  session, and the Activity panel.
+- **Program resume** ([OSC 7577](https://www.superlogical.com/rex/docs/build/program-resume)):
+  programs that report how to restart, such as editors and coding agents, come back after a
+  restart.
 
-## Build
+**Without a Rex server**
+- Local sessions keep running when you close the window, like `screen`, and come back with
+  their screen and history.
+- SSH hosts without Rex get plain SSH sessions, kept alive with `dtach` when the host has it.
 
-Needs Rust 1.96 or newer and [Zig](https://ziglang.org) 0.17 on `PATH` (the first build
-compiles libghostty-vt).
+## Install
 
-```sh
-cargo build --release
-./target/release/kinglet
-```
-
-To install it with its icon and app-menu entry (into `~/.local`; it builds first if needed):
+Download `kinglet-0.1.0-linux-x86_64.tar.gz` from the
+[releases page](../../releases), then:
 
 ```sh
-./install-linux.sh                              # for you
-PREFIX=/usr/local sudo -E ./install-linux.sh    # for everyone
-./install-linux.sh --uninstall                  # remove it again
+tar xzf kinglet-0.1.0-linux-x86_64.tar.gz
+cd kinglet-0.1.0
+./install-linux.sh
 ```
 
-## Use
+That puts the program in `~/.local/bin`, and the icon and menu entry in `~/.local/share`.
+For every user, run `PREFIX=/usr/local sudo -E ./install-linux.sh`. To remove it, run
+`./install-linux.sh --uninstall`.
 
-- **Connect over SSH…** (Ctrl+Alt+N) opens a session on a host. If the host runs a Rex
-  server, all its sessions appear in the sidebar and come back when Kinglet starts again.
-- **Ctrl+Shift+P** is the command palette, **F1** lists every shortcut.
-- Right-click a pane to split it, open a tab, copy or paste.
-- Rex for Mac's `cmd` shortcuts are Ctrl+Shift here, and `cmd` in your `init.lua` bindings is
-  read the same way.
+The release runs on x86-64 Linux with glibc 2.30 or newer (Ubuntu 20.04, Debian 11, Fedora 32
+and later), under Wayland or X11.
 
-## Tests
+### From source
+
+You need Rust 1.96 or newer and [Zig](https://ziglang.org) 0.17 on `PATH`; the first build
+compiles libghostty.
 
 ```sh
-cargo test
-# Against a real Rex server (creates and removes a test session):
-REX_TEST_HOST=myhost cargo test live -- --ignored
+git clone https://github.com/asm0dey/kinglet
+cd kinglet
+./install-linux.sh        # builds, then installs
 ```
+
+## Getting started
+
+- **Connect to a Rex server**: click **Connect over SSH…** (Ctrl+Alt+N) and pick a host from
+  your SSH config, or type `ssh://user@host`. If the host runs Rex, all its sessions appear in
+  the sidebar. Setting up a server is covered in
+  [Installing Rex on Linux](https://www.superlogical.com/rex/docs/linux/installation).
+- **Command palette**: Ctrl+Shift+P runs any action, yours from `init.lua` included.
+- **Shortcuts**: F1 lists them all. Right-click a pane for split, new tab, copy and paste.
+- **Settings** (Ctrl+,): theme, terminal font and size, startup command.
+
+### Common shortcuts
+
+| Action | Keys |
+| --- | --- |
+| Command palette | Ctrl+Shift+P |
+| Change session | Ctrl+Shift+K |
+| New tab / close | Ctrl+Shift+T / Ctrl+Shift+W |
+| Split right / down | Ctrl+Shift+D / Ctrl+Shift+E |
+| Move between panes | Ctrl+Shift+arrows |
+| Zoom pane | Ctrl+Shift+Enter |
+| Float pane | Ctrl+Alt+Shift+F |
+| Find | Ctrl+Shift+F |
+| Copy / paste | Ctrl+Shift+C / Ctrl+Shift+V |
+| Font size | Ctrl+= / Ctrl+- / Ctrl+0 |
+
+Rex for Mac's `cmd` shortcuts are Ctrl+Shift in Kinglet, because plain Ctrl keys belong to the
+shell. In your `init.lua`, a binding written with `cmd` is read the same way.
+
+## Where things are kept
+
+- Settings, saved hosts and local sessions: `~/.local/state/rex-linux/`
+- Running local panes: `$XDG_RUNTIME_DIR/rex-linux-<uid>/` (until you log out)
+
+## Development
+
+```sh
+cargo test                                            # unit tests and the mechanics check
+REX_TEST_HOST=myhost cargo test live -- --ignored     # against a real Rex server over SSH
+```
+
+`MECHANICS.md` and `mechanics.json` record the values Kinglet takes from Rex (limits, defaults,
+protocol details) and where each one came from; `cargo test` checks the program against them.
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE). libghostty-vt is © Mitchell Hashimoto and the Ghostty contributors
-(MIT). The colour themes in `assets/themes.json` come from Rex for Mac.
+MIT, see [LICENSE](LICENSE).
+
+libghostty-vt is © Mitchell Hashimoto and the Ghostty contributors (MIT). The colour themes in
+`assets/themes.json` come from Rex for Mac.

@@ -2,7 +2,7 @@
 # Installs Kinglet for the current user: the program, its icon, and its desktop entry, so it
 # shows up in the app menu.
 #
-#   ./install-linux.sh              build (if needed) and install into ~/.local
+#   ./install-linux.sh              install into ~/.local (from a source checkout it builds first)
 #   PREFIX=/usr/local sudo -E ./install-linux.sh   install for every user
 #   ./install-linux.sh --uninstall  remove what it installed
 set -eu
@@ -26,12 +26,17 @@ if [ "${1:-}" = "--uninstall" ]; then
     exit 0
 fi
 
-if [ ! -x target/release/kinglet ] || [ -n "$(find src assets Cargo.toml Cargo.lock -newer target/release/kinglet 2>/dev/null | head -n 1)" ]; then
-    echo "Building Kinglet (the first build also compiles libghostty and needs Zig 0.17)…"
-    cargo build --release
+if [ -x ./kinglet ] && [ ! -f Cargo.toml ]; then
+    PROGRAM=./kinglet # a release download: the program comes ready-built
+else
+    PROGRAM=target/release/kinglet
+    if [ ! -x "$PROGRAM" ] || [ -n "$(find src assets Cargo.toml Cargo.lock -newer "$PROGRAM" 2>/dev/null | head -n 1)" ]; then
+        echo "Building Kinglet (the first build also compiles libghostty and needs Zig 0.17)…"
+        cargo build --release
+    fi
 fi
 
-install -Dm755 target/release/kinglet "$BIN"
+install -Dm755 "$PROGRAM" "$BIN"
 install -Dm644 assets/kinglet.svg "$ICONS/scalable/apps/kinglet.svg"
 install -Dm644 assets/kinglet.png "$ICONS/256x256/apps/kinglet.png"
 # The menu starts the program by its full path, so it works even when $PREFIX/bin isn't on PATH.

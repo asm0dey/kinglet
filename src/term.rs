@@ -175,6 +175,10 @@ pub struct Term {
     resume_times: HashMap<u32, i64>,
     /// A block on a Rex server: output comes from its data stream, typing and size go to the server.
     pub rex: Option<RexIo>,
+    /// Input to type once the shell shows its first prompt; typed earlier, its startup can eat it.
+    at_prompt: Option<Vec<u8>>,
+    /// When the first output arrived, for shells that don't mark their prompt.
+    first_output: Option<f64>,
 }
 
 pub struct RexIo {
@@ -306,7 +310,7 @@ impl Term {
         if !is_root {
             cmd.env("OSC7577_TOKEN", &token);
         }
-        let (mut reader, mut writer, master, child, held) = if s.hold && !remote {
+        let (mut reader, writer, master, child, held) = if s.hold && !remote {
             let (c, r, w) = crate::hold::attach_or_start(s.id, cmd, rows, cols, &token)?;
             token = c.token.clone();
             (r, w, None, None, Some(c))
@@ -339,11 +343,8 @@ impl Term {
         }
         apply_theme(&mut vt, s.theme);
 
-        if let Some(rec) = s.resume.filter(|_| !remote && !reattached) {
-            if let Some(line) = resume::resume_line(rec, &shell) {
-                let _ = writer.write_all(line.as_bytes());
-            }
-        }
+        // The resume command is typed at the shell's first prompt (spec: after its startup files).
+        let at_prompt = s.resume.filter(|_| !remote && !reattached).and_then(|rec| resume::resume_line(rec, &shell)).map(String::into_bytes);
 
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = s.ctx.clone();
@@ -395,6 +396,8 @@ impl Term {
             resume: None,
             resume_times: HashMap::new(),
             rex: None,
+            at_prompt,
+            first_output: None,
         })
     }
 
@@ -442,6 +445,8 @@ impl Term {
             status_changed_at: 0.0,
             resume: None,
             resume_times: HashMap::new(),
+            at_prompt: None,
+            first_output: None,
             rex: Some(RexIo { ctl, session, block, conn, snap: Some(Vec::new()), apc: crate::rex::ApcScanner::default() }),
         })
     }
@@ -484,14 +489,30 @@ impl Term {
         out
     }
 
+    /// Types `bytes` at the shell's first prompt (OSC 133;A from shell integration), or 3 s after
+    /// its first output for a shell that doesn't mark prompts; right away if the prompt was seen.
+    pub fn type_at_prompt(&mut self, bytes: &[u8]) {
+        match &mut self.at_prompt {
+            Some(b) => b.extend_from_slice(bytes),
+            None if self.first_output.is_none() => self.at_prompt = Some(bytes.to_vec()),
+            None => self.write(bytes),
+        }
+    }
+
     /// Feeds everything the shell wrote since the last frame. Returns true when something arrived.
     pub fn pump(&mut self, now: f64) -> bool {
+        if self.first_output.is_some_and(|t| now - t > 3.0) {
+            if let Some(b) = self.at_prompt.take() {
+                let _ = self.writer.write_all(&b);
+            }
+        }
         let mut any = false;
         let mut found = Vec::new();
         loop {
             match self.rx.try_recv() {
                 Ok(bytes) => {
                     any = true;
+                    self.first_output.get_or_insert(now);
                     let bytes = self.rex_bytes(bytes);
                     self.scanner.feed(&bytes, &mut found);
                     self.vt.vt_write(&bytes);
@@ -569,7 +590,12 @@ impl Term {
                     }
                 }
             }
-            Found::PromptStart => self.status.drop_transient(),
+            Found::PromptStart => {
+                self.status.drop_transient();
+                if let Some(b) = self.at_prompt.take() {
+                    let _ = self.writer.write_all(&b);
+                }
+            }
             Found::FullReset => self.status.reset(),
         }
     }
