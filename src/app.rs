@@ -934,13 +934,41 @@ impl RexApp {
                 }
             }
         }
-        // A data stream for every terminal, so output and status reach the app.
+        self.open_streams(server, &sid, blocks);
+    }
+
+    /// A data stream for every terminal, so output and status reach the app. Streams already
+    /// open or being opened are left alone.
+    fn open_streams(&mut self, server: &str, sid: &str, blocks: Vec<BlockId>) {
         for b in blocks {
             let Some(bid) = self.server_id_of(b) else { continue };
             if self.streams.insert(bid.clone()) {
                 let payload = serde_json::json!({"session_id": sid, "block_id": bid, "data_ref_id": "terminal", "subprotocol": "rex.data.terminal.v1"});
-                self.rex_request(server, "data.connect", payload, Req::Ticket(sid.clone(), bid));
+                self.rex_request(server, "data.connect", payload, Req::Ticket(sid.to_string(), bid));
             }
+        }
+    }
+
+    /// Asks again for the streams of shown server panes that have none: after a failed
+    /// data.connect or terminal connection, or a stream that ended.
+    fn retry_streams(&mut self) {
+        let mut todo = Vec::new();
+        for s in &self.sessions {
+            let Some(link) = &s.rex else { continue };
+            if self.servers.iter().all(|sv| sv.name != link.server || sv.down) {
+                continue;
+            }
+            let mut blocks = Vec::new();
+            for w in &s.windows {
+                w.leaves(&mut blocks);
+            }
+            blocks.retain(|b| !self.terms.contains_key(b));
+            if !blocks.is_empty() {
+                todo.push((link.server.clone(), link.session_id.clone(), blocks));
+            }
+        }
+        for (server, sid, blocks) in todo {
+            self.open_streams(&server, &sid, blocks);
         }
     }
 
@@ -1091,7 +1119,14 @@ impl RexApp {
                         }
                         let sv = &mut self.servers[i];
                         sv.down = false;
-                        sv.reqs.clear();
+                        // Unanswered data.connect requests are lost with the old connection:
+                        // their panes would wait forever, so they ask again.
+                        for r in sv.reqs.drain().map(|(_, r)| r) {
+                            if let Req::Ticket(_, bid) = r {
+                                self.streams.remove(&bid);
+                            }
+                        }
+                        let sv = &mut self.servers[i];
                         sv.prefix.clear();
                         sv.sync();
                         let ctx = self.ctx.clone();
@@ -3561,6 +3596,7 @@ impl eframe::App for RexApp {
             for t in self.terms.values_mut() {
                 t.check_resume_owner();
             }
+            self.retry_streams();
         }
         if self.persist && now - self.last_save > SAVE_EVERY_S {
             self.last_save = now;
@@ -3720,4 +3756,59 @@ fn paste_text() -> Option<String> {
 fn copy_then_paste_round_trips() {
     copy_text("kinglet clipboard test".into());
     assert_eq!(paste_text().as_deref(), Some("kinglet clipboard test"));
+}
+
+/// `REX_TEST_HOST=<ssh host> cargo test live_panes -- --ignored --nocapture`
+#[cfg(test)]
+mod live_stream_tests {
+    use super::*;
+
+    fn pump_until(app: &mut RexApp, secs: u64, mut done: impl FnMut(&RexApp) -> bool) -> bool {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while std::time::Instant::now() < end {
+            app.pump_rex();
+            app.retry_streams(); // what the app does every RESUME_CHECK_S
+            if done(app) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    #[ignore]
+    fn live_panes_get_their_terminal_back() {
+        let Ok(host) = std::env::var("REX_TEST_HOST") else {
+            eprintln!("skipped: set REX_TEST_HOST to an ssh host that runs a Rex server");
+            return;
+        };
+        let mut app = RexApp::new(&egui::Context::default(), Some(std::env::temp_dir().join("kinglet-unused.png")));
+        app.rex_connect(host.clone(), rex::Target::Ssh(host.clone()), true);
+        // The created session becomes current; its pane gets a terminal.
+        assert!(pump_until(&mut app, 60, |a| a.select_rex.is_some()), "session created");
+        assert!(pump_until(&mut app, 60, |a| a.select_rex.is_none()), "session shown");
+        let sid = app.session().and_then(|s| s.rex.clone()).expect("a Rex session").session_id;
+        let block = app.focused().expect("a pane");
+        let bid = app.server_id_of(block).unwrap();
+        assert!(pump_until(&mut app, 60, |a| a.terms.contains_key(&block)), "terminal opened");
+
+        // A terminal connection that failed is asked for again.
+        app.terms.remove(&block);
+        app.streams.remove(&bid);
+        assert!(pump_until(&mut app, 60, |a| a.terms.contains_key(&block)), "terminal reopened after a failure");
+
+        // The control connection drops while the terminal is being asked for: the answer is
+        // lost, and after reconnecting the pane asks again instead of waiting forever.
+        app.terms.remove(&block);
+        app.streams.remove(&bid);
+        app.retry_streams();
+        app.servers[0].ctl.cut();
+        assert!(pump_until(&mut app, 90, |a| a.terms.contains_key(&block)), "terminal reopened after reconnecting");
+
+        let ctl = app.servers[0].ctl.clone();
+        ctl.request("session.destroy", serde_json::json!({"session_id": sid}));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        ctl.close();
+    }
 }
