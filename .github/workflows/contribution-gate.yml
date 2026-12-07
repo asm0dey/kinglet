@@ -41,7 +41,7 @@ jobs:
       # Checks out the base repository (the default ref for
       # pull_request_target), so the detection script is the trusted,
       # reviewed version — not whatever the PR proposes.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Evaluate contribution declaration
         id: gate
@@ -64,7 +64,7 @@ jobs:
           PY
 
       - name: Post sticky comment
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
           VERDICT: ${{ steps.gate.outputs.verdict }}
           REASONS: ${{ steps.gate.outputs.reasons }}
