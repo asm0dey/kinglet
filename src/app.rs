@@ -882,17 +882,36 @@ impl RexApp {
         self.rex_connect(host.name.clone(), rex::Target::Ssh(host.address.clone()), true);
     }
 
+    /// Connects to a host's Rex server in the background. `create` (the person asked for a
+    /// session there) always tries now; a saved host that can't be reached is tried again
+    /// until it can, so its sessions show up when it comes back.
     fn rex_connect(&mut self, name: String, target: rex::Target, create: bool) {
-        if !self.connecting.insert(name.clone()) {
+        if !self.connecting.insert(name.clone()) && !create {
             return;
+        }
+        if create {
+            let ctx = self.ctx.clone();
+            self.notice(&ctx, format!("Connecting to {name}…"));
         }
         let tx = self.ctl_ch.0.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let c2 = ctx.clone();
-            let r = rex::Control::connect(&target, move || c2.request_repaint());
-            let _ = tx.send((name, target, create, r));
-            ctx.request_repaint();
+            let mut attempt = 0;
+            loop {
+                let c2 = ctx.clone();
+                let r = rex::Control::connect(&target, move || c2.request_repaint());
+                let retry = !create && matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::NotConnected);
+                // Only the first failure is reported; later ones would repeat it.
+                if attempt == 0 || !retry {
+                    let _ = tx.send((name.clone(), target.clone(), create, r));
+                    ctx.request_repaint();
+                }
+                if !retry {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(rex::backoff(attempt)));
+                attempt += 1;
+            }
         });
     }
 
@@ -1050,8 +1069,18 @@ impl RexApp {
     /// Answers and events from every Rex server.
     fn pump_rex(&mut self) {
         while let Ok((name, target, create, r)) = self.ctl_ch.1.try_recv() {
-            self.connecting.remove(&name);
+            let retrying = !create && matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::NotConnected);
+            if !retrying {
+                self.connecting.remove(&name);
+            }
             match r {
+                // Already connected (a retry and a request crossed): use the connection there is.
+                Ok((ctl, _)) if self.servers.iter().any(|s| s.name == name) => {
+                    ctl.close();
+                    if create {
+                        self.open_host(Host { name: name.clone(), address: String::new() });
+                    }
+                }
                 Ok((ctl, rx)) => {
                     // Remember the host, so its sessions come back when the app opens again.
                     if let rex::Target::Ssh(addr) = &target {
@@ -1066,6 +1095,11 @@ impl RexApp {
                         sv.reqs.insert(id, Req::Create);
                     }
                     self.servers.push(sv);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotConnected => {
+                    let ctx = self.ctx.clone();
+                    let more = if retrying { "; Kinglet keeps trying and shows its sessions when it's back" } else { "" };
+                    self.notice(&ctx, format!("Can't connect to {name}: {e}{more}"));
                 }
                 Err(e) if create => {
                     // No Rex server there: a plain SSH session instead.
@@ -3980,6 +4014,22 @@ mod live_stream_tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         false
+    }
+
+    #[test]
+    fn unreachable_hosts_say_so() {
+        let mut app = RexApp::new(&egui::Context::default(), Some(std::env::temp_dir().join("kinglet-unused.png")));
+        let sessions = app.sessions.len();
+        let host = "kinglet-test.invalid".to_string();
+        // Asked for by the person: a clear message, and no plain SSH session that would fail too.
+        app.rex_connect(host.clone(), rex::Target::Ssh(host.clone()), true);
+        assert!(pump_until(&mut app, 30, |a| a.notice.as_ref().is_some_and(|n| n.0.starts_with("Can't connect"))), "told");
+        assert_eq!(app.sessions.len(), sessions, "no session opened");
+        assert!(!app.connecting.contains(&host));
+        // A saved host: tried again in the background.
+        app.rex_connect(host.clone(), rex::Target::Ssh(host.clone()), false);
+        assert!(pump_until(&mut app, 30, |a| a.notice.as_ref().is_some_and(|n| n.0.contains("keeps trying"))), "told it keeps trying");
+        assert!(app.connecting.contains(&host), "still trying");
     }
 
     #[test]
