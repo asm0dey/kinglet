@@ -7,6 +7,7 @@ use crate::rex;
 use crate::status::{Kind, Record, State};
 use crate::term::{self, Spawn, Term};
 use crate::theme::{self, Theme, mix};
+use crate::update;
 use egui::{Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use ghostty_vt::terminal::ScrollViewport;
 use serde::{Deserialize, Serialize};
@@ -164,6 +165,18 @@ impl RexServer {
 
 type ConnResult = (String, String, String, std::io::Result<rex::DataConn>);
 
+/// Where updating stands.
+#[derive(Clone)]
+enum Update {
+    None,
+    Checking,
+    UpToDate,
+    Available(update::Release),
+    Installing(String),
+    Ready(String),
+    Failed(String),
+}
+
 struct Retry {
     target: rex::Target,
     attempt: u32,
@@ -200,6 +213,13 @@ pub struct Settings {
     /// Changed shortcuts: action → keys ("ctrl+shift+d"), empty for none.
     #[serde(default)]
     pub shortcuts: std::collections::BTreeMap<String, String>,
+    /// Look for a new release on GitHub at start and once a day.
+    #[serde(default = "yes")]
+    pub check_updates: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -220,6 +240,7 @@ impl Default for Settings {
             hosts: Vec::new(),
             font_family: String::new(),
             shortcuts: Default::default(),
+            check_updates: true,
         }
     }
 }
@@ -236,6 +257,7 @@ const FONT_STEP_SETTINGS: f32 = 0.5; // 0x101ded570 / 0x101ded728 in 0x100606bd2
 const FONT_STEP_KEYS: f32 = 1.0; // estimated: Ghostty's increase_font_size:1
 const SAVE_EVERY_S: f64 = 30.0; // estimated
 const RESUME_CHECK_S: f64 = 2.0; // estimated
+const UPDATE_EVERY_S: f64 = 24.0 * 3600.0;
 
 /// The font size the original keeps: clamped to 8…64, 12 when not a number (0x100a4598e).
 fn clamp_font(f: f32) -> f32 {
@@ -466,6 +488,7 @@ const ACTIONS: &[(&str, &str, &str)] = &[
     ("client.settings", "Settings…", "App"),
     ("client.key_hints.show", "Show Keyboard Shortcuts", "App"),
     ("client.version.copy", "Copy Version Info", "App"),
+    ("client.update.check", "Check for Updates", "App"),
     ("client.close", "Close", "Window"),
     ("session.new", "New Session", "Session"),
     ("session.new.on_host", "New Session on Host…", "Session"),
@@ -741,6 +764,10 @@ pub struct RexApp {
     cancelled: std::collections::HashSet<String>,
     /// Images (Kitty graphics) on screen: (pane, image id, generation) → texture.
     textures: HashMap<(BlockId, u32, u64), egui::TextureHandle>,
+    update: Update,
+    update_ch: (std::sync::mpsc::Sender<Update>, std::sync::mpsc::Receiver<Update>),
+    /// When the app last looked for a release (egui time), to look again a day later.
+    update_checked: Option<f64>,
 }
 
 impl RexApp {
@@ -790,6 +817,9 @@ impl RexApp {
             retry: HashMap::new(),
             cancelled: Default::default(),
             textures: HashMap::new(),
+            update: Update::None,
+            update_ch: std::sync::mpsc::channel(),
+            update_checked: None,
         };
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         match screenshot {
@@ -1296,6 +1326,73 @@ impl RexApp {
         self.servers.remove(i);
     }
 
+    /// Looks for a newer release in the background.
+    fn check_update(&mut self) {
+        if matches!(self.update, Update::Checking | Update::Installing(_)) {
+            return;
+        }
+        self.update = Update::Checking;
+        let (tx, ctx) = (self.update_ch.0.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let u = match update::latest() {
+                Ok(Some(r)) => Update::Available(r),
+                Ok(None) => Update::UpToDate,
+                Err(e) => Update::Failed(e.to_string()),
+            };
+            let _ = tx.send(u);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Downloads and puts in place the release found, when this copy can replace itself;
+    /// otherwise says why and opens the release page.
+    fn install_update(&mut self) {
+        let Update::Available(rel) = self.update.clone() else { return };
+        if let Some(why) = update::blocker() {
+            let ctx = self.ctx.clone();
+            self.notice(&ctx, format!("Can't update here: {why}"));
+            open_link(rel.page);
+            return;
+        }
+        self.update = Update::Installing(rel.version.clone());
+        let (tx, ctx) = (self.update_ch.0.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let u = match update::install(&rel) {
+                Ok(()) => Update::Ready(rel.version.clone()),
+                Err(e) => Update::Failed(e.to_string()),
+            };
+            let _ = tx.send(u);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Saves, starts the new program and closes this window; sessions come back in the new one.
+    fn restart_for_update(&mut self, ctx: &egui::Context) {
+        self.save();
+        match update::restart() {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.notice(ctx, format!("Couldn't restart: {e}")),
+        }
+    }
+
+    /// Update answers, and the daily check.
+    fn pump_update(&mut self, now: f64) {
+        while let Ok(u) = self.update_ch.1.try_recv() {
+            let ctx = self.ctx.clone();
+            match &u {
+                Update::Available(r) => self.notice(&ctx, format!("Kinglet {} is available: click Update in the toolbar", r.version)),
+                Update::Ready(v) => self.notice(&ctx, format!("Kinglet {v} is installed: restart to use it")),
+                Update::Failed(e) if matches!(self.update, Update::Installing(_)) => self.notice(&ctx, format!("Update failed: {e}")),
+                _ => {}
+            }
+            self.update = u;
+        }
+        if self.settings.check_updates && self.shot.is_none() && self.update_checked.is_none_or(|t| now - t > UPDATE_EVERY_S) && !matches!(self.update, Update::Ready(_)) {
+            self.update_checked = Some(now);
+            self.check_update();
+        }
+    }
+
     /// Hosts the Hosts list shows: saved ones, connected servers, and ones that failed.
     fn host_names(&self) -> Vec<String> {
         let mut out: Vec<String> = self.servers.iter().map(|s| s.name.clone()).collect();
@@ -1786,6 +1883,9 @@ impl RexApp {
                 }
             }
             "client.settings" => self.settings_open = !self.settings_open,
+            "client.update.check" => self.check_update(),
+            "client.update.install" => self.install_update(),
+            "client.update.restart" => self.restart_for_update(ctx),
             "client.key_hints.show" => self.shortcuts_open = !self.shortcuts_open,
             "client.version.copy" => {
                 copy_text(VERSION.into());
@@ -2946,6 +3046,19 @@ impl RexApp {
                 if ui.add(egui::Button::new(egui::RichText::new(label).size(12.0).color(th.muted())).fill(mix(th.chrome(), th.fg, 0.05)).corner_radius(6.0)).clicked() {
                     act = Some("client.palette.toggle".into());
                 }
+                let (text, tip) = match &self.update {
+                    Update::Available(r) => (format!("Update to {}", r.version), "Download and install the new release"),
+                    Update::Installing(v) => (format!("Installing {v}…"), "Downloading the new release"),
+                    Update::Ready(_) => ("Restart to update".to_string(), "Restart Kinglet; your sessions come back"),
+                    _ => (String::new(), ""),
+                };
+                if !text.is_empty() && ui.add(egui::Button::new(egui::RichText::new(text).size(12.0).color(th.ansi[4])).frame(false)).on_hover_text(tip).clicked() {
+                    match self.update {
+                        Update::Available(_) => act = Some("client.update.install".into()),
+                        Update::Ready(_) => act = Some("client.update.restart".into()),
+                        _ => {}
+                    }
+                }
             });
         });
         if let Some(wi) = pick {
@@ -3774,6 +3887,7 @@ impl RexApp {
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.settings_open;
         let mut changed_theme = false;
+        let mut check_now = false;
         egui::Window::new("Settings").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             egui::Grid::new("settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                 ui.label("Color Scheme");
@@ -3840,11 +3954,34 @@ impl RexApp {
                 ui.label("Inactive Pane Content Opacity");
                 ui.add(egui::Slider::new(&mut self.settings.inactive_opacity, OPACITY_MIN..=OPACITY_MAX)); // clamp 0x101ded548..0x101ded4a8 in 0x100a4ee18
                 ui.end_row();
+                ui.label("Updates");
+                ui.vertical(|ui| {
+                    ui.checkbox(&mut self.settings.check_updates, "Check GitHub for new releases daily");
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!matches!(self.update, Update::Checking | Update::Installing(_)), egui::Button::new("Check Now")).clicked() {
+                            check_now = true;
+                        }
+                        let state = match &self.update {
+                            Update::None => String::new(),
+                            Update::Checking => "Checking…".into(),
+                            Update::UpToDate => "Up to date".into(),
+                            Update::Available(r) => format!("{} is available", r.version),
+                            Update::Installing(v) => format!("Installing {v}…"),
+                            Update::Ready(v) => format!("{v} installed: restart to use it"),
+                            Update::Failed(e) => e.clone(),
+                        };
+                        ui.label(egui::RichText::new(state).weak());
+                    });
+                });
+                ui.end_row();
             });
             ui.add_space(6.0);
             ui.label(egui::RichText::new(VERSION).size(11.0).weak());
         });
         self.settings_open = open;
+        if check_now {
+            self.check_update();
+        }
         if changed_theme {
             self.apply_theme();
         }
@@ -3912,6 +4049,7 @@ impl eframe::App for RexApp {
 
         self.run_retries(now);
         self.pump_rex();
+        self.pump_update(now);
 
         // Output from every shell, then panes whose shell ended close (as in most terminals).
         let mut exited = Vec::new();

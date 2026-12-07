@@ -9,8 +9,10 @@ mod ssh;
 mod status;
 mod term;
 mod theme;
+mod update;
 
 fn main() -> eframe::Result {
+    let _ = update::exe(); // its path, before an update can replace the file
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--hold") {
         // The keeper of one pane (see hold.rs); never opens a window.

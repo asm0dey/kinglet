@@ -69,6 +69,11 @@ That puts the program in `~/.local/bin`, and the icon and menu entry in `~/.loca
 For every user, run `PREFIX=/usr/local sudo -E ./install-linux.sh`. To remove it, run
 `./install-linux.sh --uninstall`.
 
+Kinglet checks GitHub for a new release once a day; when there is one, **Update to …** appears
+in the toolbar. It downloads the release, checks it against its published SHA-256, replaces the
+program and offers to restart (your sessions come back). Turn the check off in Settings. A copy
+installed with sudo can't replace itself: it opens the release page instead.
+
 The release runs on x86-64 Linux with glibc 2.30 or newer (Ubuntu 20.04, Debian 11, Fedora 32
 and later), under Wayland or X11.
 

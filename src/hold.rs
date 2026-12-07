@@ -104,7 +104,7 @@ pub fn attach_or_start(block: u64, cmd: CommandBuilder, rows: u16, cols: u16, to
                 token: token.to_string(),
             };
             let spec = serde_json::to_string(&spec).map_err(std::io::Error::other)?;
-            let mut c = std::process::Command::new(std::env::current_exe()?);
+            let mut c = std::process::Command::new(crate::update::exe());
             c.arg("--hold").arg(&sock).env("REX_HOLD_SPEC", spec);
             c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
             // Its own session: closing the app (or its terminal) doesn't hang it up.
