@@ -125,12 +125,12 @@ fn measure(name: &str) -> Option<Value> {
         "floating pane default bounds" => json!(FLOAT_BOUNDS.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")),
 
         // Shortcuts: the key the default key map binds to each action.
-        "command palette" => json!(shortcut_of("client.palette.toggle")?),
-        "change session" => json!(shortcut_of("session.switch")?),
-        "new tab" => json!(shortcut_of("client.tab.new")?),
-        "split right" => json!(shortcut_of("pane.split.right")?),
-        "split down" => json!(shortcut_of("pane.split.down")?),
-        "zoom pane" => json!(shortcut_of("pane.zoom")?),
+        "command palette" => json!(shortcut_of(&Default::default(), "client.palette.toggle")?),
+        "change session" => json!(shortcut_of(&Default::default(), "session.switch")?),
+        "new tab" => json!(shortcut_of(&Default::default(), "client.tab.new")?),
+        "split right" => json!(shortcut_of(&Default::default(), "pane.split.right")?),
+        "split down" => json!(shortcut_of(&Default::default(), "pane.split.down")?),
+        "zoom pane" => json!(shortcut_of(&Default::default(), "pane.zoom")?),
 
         // Rex server protocol.
         "rex api revision" => json!(crate::rex::API_REVISION),

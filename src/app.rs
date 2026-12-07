@@ -154,7 +154,7 @@ impl RexServer {
     fn request_keymap(&mut self) {
         // The actions this app performs itself, so bindings to them resolve on the server.
         let mut actions: Vec<serde_json::Value> = ACTIONS.iter().map(|(n, t, g)| serde_json::json!({"name": n, "kind": "client", "title": t, "category": g})).collect();
-        for (n, t) in [("pane.split", "Split Pane"), ("pane.focus", "Focus Pane"), ("pane.move", "Move Pane"), ("pane.resize", "Resize Pane"), ("client.tab.goto", "Go to Tab"), ("pane.float", "Float Pane"), ("pane.new_floating", "New Floating Pane"), ("pane.minimize_floating", "Minimize Floating Window"), ("pane.minimize_all_floating", "Minimize All Floating Windows")] {
+        for (n, t) in [("pane.split", "Split Pane"), ("pane.focus", "Focus Pane"), ("pane.move", "Move Pane"), ("pane.resize", "Resize Pane"), ("client.tab.goto", "Go to Tab"), ("pane.float", "Float Pane"), ("pane.new_floating", "New Floating Pane"), ("pane.minimize_floating", "Minimize Floating Window"), ("pane.minimize_all_floating", "Minimize All Floating Windows"), ("client.url.open", "Open URL")] {
             actions.push(serde_json::json!({"name": n, "kind": "client", "title": t}));
         }
         let id = self.ctl.request("client.keymap", serde_json::json!({"actions": actions, "server_actions": "all"}));
@@ -190,6 +190,9 @@ pub struct Settings {
     /// Terminal font family; empty is the system's monospace font.
     #[serde(default)]
     pub font_family: String,
+    /// Changed shortcuts: action → keys ("ctrl+shift+d"), empty for none.
+    #[serde(default)]
+    pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -209,6 +212,7 @@ impl Default for Settings {
             inactive_opacity: INACTIVE_OPACITY,
             hosts: Vec::new(),
             font_family: String::new(),
+            shortcuts: Default::default(),
         }
     }
 }
@@ -342,7 +346,7 @@ fn parse_chord(s: &str) -> Chord {
                     "f3" => Key::F3,
                     "plus" => Key::Plus,
                     d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => Key::from_name(d).unwrap_or(Key::Escape),
-                    other => Key::from_name(&other.to_uppercase()).unwrap_or(Key::Escape),
+                    other => Key::ALL.iter().copied().find(|k| k.name().eq_ignore_ascii_case(other)).unwrap_or(Key::Escape),
                 }
             }
         }
@@ -539,8 +543,70 @@ const ACTIONS: &[(&str, &str, &str)] = &[
     ("client.appearance.switch_mode", "Switch Appearance Mode", "View"),
 ];
 
-fn shortcut_of(action: &str) -> Option<&'static str> {
-    KEYMAP.iter().find(|(_, a)| *a == action).map(|(k, _)| *k)
+/// The keys shown for an action: the changed ones, else its first default.
+fn shortcut_of(changed: &std::collections::BTreeMap<String, String>, action: &str) -> Option<String> {
+    match changed.get(action) {
+        Some(k) => (!k.is_empty()).then(|| k.clone()),
+        None => KEYMAP.iter().find(|(_, a)| *a == action).map(|(k, _)| k.to_string()),
+    }
+}
+
+/// Every action that can have a shortcut, palette order first, each once.
+fn bindable() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = ACTIONS.iter().map(|a| a.0).collect();
+    for (_, a) in KEYMAP {
+        if !out.contains(a) {
+            out.push(a);
+        }
+    }
+    out
+}
+
+fn action_title(action: &str) -> String {
+    if let Some(n) = action.strip_prefix("client.tab.goto:") {
+        return format!("Go to Tab {n}");
+    }
+    ACTIONS.iter().find(|a| a.0 == action).map(|a| a.1.to_string()).unwrap_or_else(|| action.to_string())
+}
+
+fn action_group(action: &str) -> &'static str {
+    ACTIONS.iter().find(|a| a.0 == action).map(|a| a.2).unwrap_or("Tabs")
+}
+
+/// The defaults, with changed actions replaced by their new keys (an action may have
+/// several default chords, e.g. Ctrl+= and Ctrl+Plus).
+fn build_keymap(changed: &std::collections::BTreeMap<String, String>) -> Vec<(Chord, &'static str)> {
+    let mut out = Vec::new();
+    for a in bindable() {
+        match changed.get(a) {
+            Some(k) if k.is_empty() => {}
+            Some(k) => out.push((parse_chord(k), a)),
+            None => out.extend(KEYMAP.iter().filter(|(_, x)| *x == a).map(|(k, _)| (parse_chord(k), a))),
+        }
+    }
+    out
+}
+
+/// The inverse of parse_chord.
+fn chord_name(c: Chord) -> String {
+    let key = match c.key {
+        Key::ArrowLeft => "left".to_string(),
+        Key::ArrowRight => "right".to_string(),
+        Key::ArrowUp => "up".to_string(),
+        Key::ArrowDown => "down".to_string(),
+        Key::OpenBracket => "[".to_string(),
+        Key::CloseBracket => "]".to_string(),
+        Key::PageUp => "pageup".to_string(),
+        Key::PageDown => "pagedown".to_string(),
+        k => k.name().to_lowercase(),
+    };
+    let mut out = String::new();
+    for (on, m) in [(c.ctrl, "ctrl+"), (c.alt, "alt+"), (c.shift, "shift+")] {
+        if on {
+            out.push_str(m);
+        }
+    }
+    out + &key
 }
 
 fn fuzzy(hay: &str, needle: &str) -> bool {
@@ -634,12 +700,17 @@ pub struct RexApp {
     rects: Vec<(BlockId, layout::Rect)>,
     cell: Vec2,
     drag_anchor: Option<(BlockId, (u16, u32))>,
+    /// The pane and button of a press reported to a program, and the last cell motion was reported for.
+    mouse_down: Option<(BlockId, ghostty_vt::mouse::Button)>,
+    mouse_cell: Option<(BlockId, (u16, u32))>,
     scroll_acc: f32,
     filter: String,
     focus_filter: bool,
     settings_open: bool,
     shortcuts_open: bool,
     shortcut_filter: String,
+    /// The action whose new shortcut the next key press sets.
+    recording: Option<&'static str>,
     families: Option<Vec<String>>,
     persist: bool,
     last_save: f64,
@@ -680,12 +751,15 @@ impl RexApp {
             rects: Vec::new(),
             cell: vec2(8.0, 16.0),
             drag_anchor: None,
+            mouse_down: None,
+            mouse_cell: None,
             scroll_acc: 0.0,
             filter: String::new(),
             focus_filter: false,
             settings_open: false,
             shortcuts_open: false,
             shortcut_filter: String::new(),
+            recording: None,
             families: None,
             persist: screenshot.is_none(),
             last_save: 0.0,
@@ -737,6 +811,7 @@ impl RexApp {
                 }
             }
         }
+        app.keymap = build_keymap(&app.settings.shortcuts);
         install_fonts(ctx, &app.settings.font_family);
         term::install_png_decoder();
         app
@@ -1241,6 +1316,14 @@ impl RexApp {
     /// Runs one of this app's actions by its Rex name and arguments, for a key binding, a
     /// `rex.client.queue` or a `client.perform`. False when there's no such action.
     fn perform_client_action(&mut self, ctx: &egui::Context, name: &str, args: &serde_json::Value) -> bool {
+        // `rex open` and $BROWSER (rex-open) on the server: the page opens here, on this computer.
+        if name == "client.url.open" {
+            let url = args["url"].as_str().filter(|u| term::openable(u));
+            if let Some(u) = url {
+                open_link(u.to_string());
+            }
+            return url.is_some();
+        }
         let dir = args["direction"].as_str();
         let mapped = match (name, dir) {
             ("pane.split", d) => format!("pane.split.{}", d.unwrap_or("auto")),
@@ -2224,6 +2307,28 @@ impl RexApp {
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
+        // Changing a shortcut: the next keys pressed become it (Esc cancels, Backspace removes it).
+        if let Some(action) = self.recording {
+            for ev in &events {
+                if let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = ev {
+                    let k = physical_key.unwrap_or(*key);
+                    // Ctrl, Shift and Alt arrive as keys of their own: wait for the key they go with.
+                    if matches!(k, Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight | Key::AltLeft | Key::AltRight | Key::SuperLeft | Key::SuperRight) {
+                        continue;
+                    }
+                    match k {
+                        Key::Escape => {}
+                        Key::Backspace | Key::Delete if !modifiers.any() => self.set_shortcut(action, String::new()),
+                        _ => self.set_shortcut(action, chord_name(Chord { ctrl: modifiers.ctrl, shift: modifiers.shift, alt: modifiers.alt, key: k })),
+                    }
+                    self.recording = None;
+                    // Nothing else acts on it (the focused button would take Enter or Space).
+                    ctx.input_mut(|i| i.consume_key(*modifiers, *key));
+                    break;
+                }
+            }
+            return;
+        }
         // Only a text field counts; a focused button or pane must not swallow the keys.
         let typing_in_field = ctx.text_edit_focused();
         let overlay_open = !matches!(self.overlay, Overlay::None);
@@ -2373,7 +2478,7 @@ impl RexApp {
         }
         ui.add_space(4.0);
         // The visible way in to remote hosts (also Ctrl+Alt+N and the palette).
-        let label = format!("Connect over SSH…   {}", chord_label(shortcut_of("session.new.on_host").unwrap_or("")));
+        let label = format!("Connect over SSH…   {}", chord_label(&shortcut_of(&self.settings.shortcuts, "session.new.on_host").unwrap_or_default()));
         if ui
             .add_sized([ui.available_width(), 26.0], egui::Button::new(egui::RichText::new(label).size(12.5)).fill(mix(th.chrome(), th.fg, 0.06)).corner_radius(6.0))
             .on_hover_text("Open a session on another computer with your ssh keys and config")
@@ -2656,7 +2761,7 @@ impl RexApp {
                 if ui.add(egui::Button::new(egui::RichText::new("Activity").size(12.0)).selected(self.settings.activity).frame(false)).clicked() {
                     act = Some("client.sidebar.activity.toggle".into());
                 }
-                let label = format!("Search actions   {}", chord_label(shortcut_of("client.palette.toggle").unwrap_or("")));
+                let label = format!("Search actions   {}", chord_label(&shortcut_of(&self.settings.shortcuts, "client.palette.toggle").unwrap_or_default()));
                 if ui.add(egui::Button::new(egui::RichText::new(label).size(12.0).color(th.muted())).fill(mix(th.chrome(), th.fg, 0.05)).corner_radius(6.0)).clicked() {
                     act = Some("client.palette.toggle".into());
                 }
@@ -2787,12 +2892,56 @@ impl RexApp {
                 let y = ((pp.y - inner.top()) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u32;
                 (x, y)
             };
-            if resp.drag_started() {
+            // A program that asked for the mouse gets clicks, drags and motion; Shift keeps
+            // them for selecting text, as in Ghostty.
+            let grabbed = t.mouse_tracking() && !ui.input(|i| i.modifiers.shift);
+            // Ctrl+click opens a link in the default browser, whether or not a program has the mouse.
+            let link = if ui.input(|i| i.modifiers.ctrl) { resp.hover_pos().map(cell_at).and_then(|(x, y)| t.link_at(x, y)) } else { None };
+            if link.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    open_link(link.clone().unwrap());
+                }
+            }
+            if grabbed {
+                use ghostty_vt::mouse::{Action, Button};
+                for e in ui.input(|i| i.events.clone()) {
+                    match e {
+                        egui::Event::PointerButton { pos, button, pressed, modifiers } => {
+                            let b = match button {
+                                egui::PointerButton::Primary => Button::Left,
+                                egui::PointerButton::Secondary => Button::Right,
+                                egui::PointerButton::Middle => Button::Middle,
+                                _ => continue,
+                            };
+                            let (x, y) = cell_at(pos);
+                            if pressed && resp.hovered() && link.is_none() {
+                                self.mouse_down = Some((id, b));
+                                t.mouse(Action::Press, Some(b), term::mods(modifiers), x, y as u16, true);
+                            } else if !pressed && self.mouse_down.is_some_and(|(d, _)| d == id) {
+                                self.mouse_down = None;
+                                t.mouse(Action::Release, Some(b), term::mods(modifiers), x, y as u16, false);
+                            }
+                        }
+                        egui::Event::PointerMoved(pos) => {
+                            let held = self.mouse_down.filter(|(d, _)| *d == id).map(|(_, b)| b);
+                            let cell = cell_at(pos);
+                            if (held.is_some() || resp.hovered()) && self.mouse_cell != Some((id, cell)) {
+                                self.mouse_cell = Some((id, cell));
+                                let m = term::mods(ui.input(|i| i.modifiers));
+                                t.mouse(Action::Motion, held, m, cell.0, cell.1 as u16, held.is_some());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if resp.drag_started() && !grabbed {
                 if let Some(pp) = resp.interact_pointer_pos() {
                     self.drag_anchor = Some((id, cell_at(pp)));
                 }
             }
-            if resp.dragged() {
+            if resp.dragged() && !grabbed {
                 if let (Some((aid, a)), Some(pp)) = (self.drag_anchor, resp.interact_pointer_pos()) {
                     if aid == id {
                         t.select(Some(a), cell_at(pp));
@@ -2804,11 +2953,11 @@ impl RexApp {
                     copy_text(text);
                 }
             }
-            if resp.clicked() {
+            if resp.clicked() && !grabbed && link.is_none() {
                 t.select(None, (0, 0));
             }
             // Double click selects a word, triple click a line.
-            if resp.double_clicked() || resp.triple_clicked() {
+            if (resp.double_clicked() || resp.triple_clicked()) && !grabbed {
                 if let Some(pp) = resp.interact_pointer_pos() {
                     let (x, y) = cell_at(pp);
                     let text = t.select_at(x, y, resp.triple_clicked());
@@ -2817,7 +2966,7 @@ impl RexApp {
                     }
                 }
             }
-            if resp.middle_clicked() {
+            if resp.middle_clicked() && !grabbed {
                 if let Some(text) = paste_text() {
                     t.paste(&text);
                 }
@@ -2835,8 +2984,10 @@ impl RexApp {
                 }
             }
             let clicked_here = resp.clicked() || resp.drag_started();
-            // Right-click menu: the everyday pane and tab actions, with their shortcuts.
-            resp.context_menu(|ui| {
+            // Right-click menu: the everyday pane and tab actions, with their shortcuts
+            // (Shift+right-click while a program has the mouse).
+            // An open menu stays open after Shift is let go.
+            if !grabbed || egui::Popup::is_any_open(ctx) { resp.context_menu(|ui| {
                 for (a, t) in [
                     ("pane.split.right", "Split Right"),
                     ("pane.split.down", "Split Down"),
@@ -2852,13 +3003,13 @@ impl RexApp {
                         ui.separator();
                         continue;
                     }
-                    let k = shortcut_of(a).map(chord_label).unwrap_or_default();
+                    let k = shortcut_of(&self.settings.shortcuts, a).map(|k| chord_label(&k)).unwrap_or_default();
                     if ui.add(egui::Button::new(t).shortcut_text(k)).clicked() {
                         menu = Some((id, a));
                         ui.close();
                     }
                 }
-            });
+            }); }
 
             // Paint the grid: backgrounds, images below the text, text, images above it.
             let fv = t.frame(|k| self.textures.contains_key(&(id, k.0, k.1)));
@@ -3060,7 +3211,7 @@ impl RexApp {
                                     resp.scroll_to_me(None);
                                 }
                                 ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, t, FontId::proportional(13.5), th.fg);
-                                let right = shortcut_of(n).map(chord_label).unwrap_or_else(|| g.to_string());
+                                let right = shortcut_of(&self.settings.shortcuts, n).map(|k| chord_label(&k)).unwrap_or_else(|| g.to_string());
                                 ui.painter().text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, right, FontId::proportional(12.0), th.muted());
                                 if resp.clicked() {
                                     clicked = Some(i);
@@ -3357,6 +3508,27 @@ impl RexApp {
         }
     }
 
+    /// Gives an action new keys ("" for none); other actions that had them lose them.
+    fn set_shortcut(&mut self, action: &'static str, keys: String) {
+        if !keys.is_empty() {
+            let chord = parse_chord(&keys);
+            let others: Vec<&'static str> = self.keymap.iter().filter(|(c, a)| *c == chord && *a != action).map(|(_, a)| *a).collect();
+            for o in others {
+                self.settings.shortcuts.insert(o.into(), String::new());
+                let ctx = self.ctx.clone();
+                self.notice(&ctx, format!("{} no longer has {}", action_title(o), chord_label(&keys)));
+            }
+        }
+        let default = KEYMAP.iter().find(|(_, a)| *a == action).map(|(k, _)| *k);
+        if default == Some(keys.as_str()) {
+            self.settings.shortcuts.remove(action);
+        } else {
+            self.settings.shortcuts.insert(action.into(), keys);
+        }
+        self.keymap = build_keymap(&self.settings.shortcuts);
+        self.save();
+    }
+
     /// Every action with its shortcut, grouped as in the palette.
     fn shortcuts_window(&mut self, ctx: &egui::Context) {
         let mut open = self.shortcuts_open;
@@ -3365,31 +3537,54 @@ impl RexApp {
             ui.add(egui::TextEdit::singleline(&mut self.shortcut_filter).hint_text("Filter").desired_width(f32::INFINITY));
             ui.add_space(4.0);
             egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.label(egui::RichText::new("Click a shortcut, then press the new keys. Backspace removes it, Esc cancels.").weak());
                 let mut group = "";
-                for (name, title, g) in ACTIONS {
-                    let Some(k) = shortcut_of(name) else { continue };
-                    if !self.shortcut_filter.is_empty() && !fuzzy(&format!("{g} {title} {}", chord_label(k)), &self.shortcut_filter) {
+                let mut record = None;
+                let mut reset = None;
+                for name in bindable() {
+                    let (title, g) = (action_title(name), action_group(name));
+                    let k = shortcut_of(&self.settings.shortcuts, name);
+                    let label = k.as_deref().map(chord_label).unwrap_or_default();
+                    if !self.shortcut_filter.is_empty() && !fuzzy(&format!("{g} {title} {label}"), &self.shortcut_filter) {
                         continue;
                     }
-                    if group != *g {
+                    if group != g {
                         group = g;
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(*g).strong());
+                        ui.label(egui::RichText::new(g).strong());
                     }
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Label::new(*title).sense(Sense::click())).on_hover_text("Run").clicked() {
+                        if ui.add(egui::Label::new(&title).sense(Sense::click())).on_hover_text("Run").clicked() {
                             run = Some(name.to_string());
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(egui::RichText::new(chord_label(k)).monospace());
+                            if self.settings.shortcuts.contains_key(name) && ui.small_button("↺").on_hover_text("Back to the default").clicked() {
+                                reset = Some(name);
+                            }
+                            let text = if self.recording == Some(name) { "Press keys…".to_string() } else if label.is_empty() { "Add".to_string() } else { label.clone() };
+                            let b = egui::Button::new(egui::RichText::new(text).monospace()).selected(self.recording == Some(name));
+                            if ui.add(b).on_hover_text("Change").clicked() {
+                                record = Some(name);
+                            }
                         });
                     });
                 }
+                if let Some(n) = record {
+                    self.recording = Some(n);
+                }
+                if let Some(n) = reset {
+                    self.settings.shortcuts.remove(n);
+                    self.keymap = build_keymap(&self.settings.shortcuts);
+                    self.save();
+                }
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Every action, with or without a shortcut, is in the command palette (Ctrl+Shift+P).").weak());
+                ui.label(egui::RichText::new("Every action is also in the command palette (Ctrl+Shift+P). Key bindings in a Rex server's init.lua work too, and come first.").weak());
             });
         });
         self.shortcuts_open = open;
+        if !open {
+            self.recording = None;
+        }
         if let Some(a) = run {
             self.run(ctx, &a);
         }
@@ -3558,6 +3753,9 @@ impl eframe::App for RexApp {
             t.watched = on_screen.contains(id);
             if t.pump(now) && t.exited {
                 exited.push(*id);
+            }
+            if let Some(text) = t.clipboard.take() {
+                copy_text(text);
             }
             if t.status_changed_at == now {
                 became_unread.push(*id);
@@ -3742,6 +3940,14 @@ fn with_clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Option<T>) -> Op
     f(c.as_mut()?)
 }
 
+/// Opens a link with the desktop's default handler (a browser for web links).
+fn open_link(url: String) {
+    // Waited for on its own thread so the finished process doesn't linger.
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("xdg-open").arg(&url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    });
+}
+
 fn copy_text(text: String) {
     with_clipboard(|c| c.set_text(text).ok());
 }
@@ -3811,4 +4017,24 @@ mod live_stream_tests {
         std::thread::sleep(std::time::Duration::from_millis(500));
         ctl.close();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn changed_shortcuts_replace_the_defaults() {
+    // Every key a shortcut can use survives being saved and read back.
+    for &key in Key::ALL {
+        let c = Chord { ctrl: true, shift: true, alt: false, key };
+        assert!(parse_chord(&chord_name(c)) == c, "{key:?} -> {}", chord_name(c));
+    }
+    let mut changed = std::collections::BTreeMap::new();
+    let split = parse_chord("ctrl+shift+d");
+    assert!(build_keymap(&changed).iter().any(|(c, a)| *c == split && *a == "pane.split.right"));
+    changed.insert("pane.split.right".to_string(), "ctrl+alt+r".to_string());
+    changed.insert("client.palette.toggle".to_string(), String::new());
+    let km = build_keymap(&changed);
+    assert!(km.iter().any(|(c, a)| *c == parse_chord("ctrl+alt+r") && *a == "pane.split.right"));
+    assert!(!km.iter().any(|(c, a)| *c == split && *a == "pane.split.right"), "the old keys are gone");
+    assert!(!km.iter().any(|(_, a)| *a == "client.palette.toggle"), "a removed shortcut is gone");
+    assert_eq!(shortcut_of(&changed, "pane.split.right").as_deref(), Some("ctrl+alt+r"));
 }

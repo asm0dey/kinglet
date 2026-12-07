@@ -9,6 +9,7 @@ use crate::resume::{self, Outcome, ResumeRecord};
 use crate::status::{self, Records};
 use crate::theme::Theme;
 use ghostty_vt::key::{self, Mods};
+use ghostty_vt::mouse;
 use ghostty_vt::render::{CellIterator, RowIterator};
 use ghostty_vt::style::{Palette, RgbColor};
 use ghostty_vt::terminal::{Mode, Point, PointCoordinate, ScrollViewport};
@@ -218,6 +219,8 @@ pub struct Term {
     last_output: f64,
     /// The app says whether the person is looking at this pane; output elsewhere is activity.
     pub watched: bool,
+    /// Text the program put on the clipboard (OSC 52), for the app to copy locally.
+    pub clipboard: Option<String>,
 }
 
 pub struct RexIo {
@@ -444,6 +447,7 @@ impl Term {
             command_started: None,
             last_output: 0.0,
             watched: false,
+            clipboard: None,
         })
     }
 
@@ -500,6 +504,7 @@ impl Term {
             command_started: None,
             last_output: 0.0,
             watched: false,
+            clipboard: None,
             rex: Some(RexIo { ctl, session, block, conn, snap: Some(Vec::new()), apc: crate::rex::ApcScanner::default() }),
         })
     }
@@ -630,6 +635,14 @@ impl Term {
                     let record = status::Record { state: status::State::Done, kind: None, progress: None, app: None, title: clean(title), msg: clean(body), seq: self.status_seq };
                     self.status.apply(status::Report::Set { id: "notification".into(), record });
                     self.status_changed_at = now;
+                }
+                // OSC 52 and friends: what Claude Code, vim, tmux and others use to copy, also
+                // over SSH. shortcut: the primary/selection clipboards are ignored; add them if asked.
+                ghostty_vt::Event::ClipboardWrite(w) if w.location == ghostty_vt::terminal::ClipboardLocation::Standard => {
+                    let text = w.contents.iter().find(|c| c.mime.starts_with("text/plain")).or(w.contents.first());
+                    if let Some(text) = text.map(|c| String::from_utf8_lossy(&c.data).into_owned()).filter(|t| !t.is_empty()) {
+                        self.clipboard = Some(text);
+                    }
                 }
                 ghostty_vt::Event::PwdChanged(p) => {
                     let p = p.strip_prefix("file://").map(|r| r.find('/').map(|i| percent_decode(&r[i..])).unwrap_or_default()).unwrap_or(p);
@@ -804,31 +817,13 @@ impl Term {
     /// gets wheel events; on the alternate screen without that, arrow keys only when the program
     /// left alternate-scroll mode (1007) on; otherwise the history scrolls.
     pub fn wheel(&mut self, lines: isize, col: u16, row: u16) {
-        use ghostty_vt::mouse;
         let n = lines.unsigned_abs();
-        if self.vt.is_mouse_tracking().unwrap_or(false) {
-            let (cw, ch) = self.cell_px;
-            let (Ok(mut enc), Ok(mut ev)) = (mouse::Encoder::new(), mouse::Event::new()) else { return };
-            enc.set_options_from_terminal(&self.vt).set_size(mouse::EncoderSize {
-                screen_width: self.size.1 as u32 * cw,
-                screen_height: self.size.0 as u32 * ch,
-                cell_width: cw,
-                cell_height: ch,
-                padding_top: 0,
-                padding_bottom: 0,
-                padding_right: 0,
-                padding_left: 0,
-            });
+        if self.mouse_tracking() {
             // Buttons 4 and 5 are the wheel, up and down.
             let btn = if lines > 0 { mouse::Button::Four } else { mouse::Button::Five };
-            ev.set_action(mouse::Action::Press)
-                .set_button(Some(btn))
-                .set_position(mouse::Position { x: (col as u32 * cw + cw / 2) as f32, y: (row as u32 * ch + ch / 2) as f32 });
-            let mut out = Vec::new();
             for _ in 0..n {
-                let _ = enc.encode_to_vec(&ev, &mut out);
+                self.mouse(mouse::Action::Press, Some(btn), Mods::empty(), col, row, false);
             }
-            self.write(&out);
         } else if self.alt_screen() {
             if self.vt.mode(Mode::ALT_SCROLL).unwrap_or(false) {
                 let k = if lines > 0 { key::Key::ArrowUp } else { key::Key::ArrowDown };
@@ -838,6 +833,34 @@ impl Term {
             }
         } else {
             self.vt.scroll_viewport(ScrollViewport::Delta(-lines * 3));
+        }
+    }
+
+    /// Whether the program asked for mouse events (htop, mc, vim, Claude Code...).
+    pub fn mouse_tracking(&self) -> bool {
+        self.vt.is_mouse_tracking().unwrap_or(false)
+    }
+
+    /// Reports a mouse event over cell (col, row) to the program, in the format and tracking
+    /// mode it asked for (the encoder drops what that mode doesn't report, e.g. plain motion).
+    pub fn mouse(&mut self, action: mouse::Action, button: Option<mouse::Button>, mods: Mods, col: u16, row: u16, any_pressed: bool) {
+        let (cw, ch) = self.cell_px;
+        let (Ok(mut enc), Ok(mut ev)) = (mouse::Encoder::new(), mouse::Event::new()) else { return };
+        enc.set_options_from_terminal(&self.vt).set_any_button_pressed(any_pressed).set_size(mouse::EncoderSize {
+            screen_width: self.size.1 as u32 * cw,
+            screen_height: self.size.0 as u32 * ch,
+            cell_width: cw,
+            cell_height: ch,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        });
+        ev.set_action(action).set_button(button).set_mods(mods).set_position(mouse::Position { x: (col as u32 * cw + cw / 2) as f32, y: (row as u32 * ch + ch / 2) as f32 });
+        let mut out = Vec::new();
+        let _ = enc.encode_to_vec(&ev, &mut out);
+        if !out.is_empty() {
+            self.write(&out);
         }
     }
 
@@ -896,6 +919,36 @@ impl Term {
         let sel = sel.ok()??;
         self.vt.set_selection(Some(&sel)).ok()?;
         self.selected_text()
+    }
+
+    /// The link at viewport cell (x, y): one a program marked (OSC 8), else a URL in the text.
+    pub fn link_at(&self, x: u16, y: u32) -> Option<String> {
+        let at = |col: u16| self.vt.grid_ref(Point::Viewport(PointCoordinate { x: col, y })).ok();
+        let r = at(x)?;
+        let mut buf = vec![0u8; 2048];
+        let n = match r.hyperlink_uri(&mut buf) {
+            Err(ghostty_vt::Error::OutOfSpace { required }) => {
+                buf.resize(required, 0);
+                r.hyperlink_uri(&mut buf).unwrap_or(0)
+            }
+            n => n.unwrap_or(0),
+        };
+        let link = if n > 0 {
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        } else {
+            // shortcut: a URL wrapped onto the next row isn't joined; join wrapped rows if it matters.
+            let (mut line, mut cols) = (Vec::new(), Vec::new());
+            let mut g = ['\0'; 16];
+            for c in 0..self.size.1 {
+                let n = at(c).and_then(|r| r.graphemes(&mut g).ok()).unwrap_or(0);
+                for ch in if n == 0 { &[' '][..] } else { &g[..n] } {
+                    line.push(*ch);
+                    cols.push(c);
+                }
+            }
+            url_in(&line, cols.iter().position(|c| *c == x)?)?
+        };
+        openable(&link).then_some(link)
     }
 
     pub fn select_all(&mut self) {
@@ -1106,6 +1159,39 @@ fn to_rgba(img: &ghostty_vt::kitty::graphics::Image<'_>, w: usize, h: usize) -> 
         _ => return None,
     };
     Some(out)
+}
+
+/// Only what a browser or mail program handles; nothing that could run a local file.
+pub fn openable(url: &str) -> bool {
+    let scheme = url.split(':').next().unwrap_or_default().to_ascii_lowercase();
+    matches!(scheme.as_str(), "http" | "https" | "mailto" | "ftp")
+}
+
+/// The URL in `line` that covers character `at`, without trailing punctuation.
+fn url_in(line: &[char], at: usize) -> Option<String> {
+    let text: String = line.iter().collect();
+    let stop = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '|');
+    for scheme in ["https://", "http://", "ftp://", "mailto:"] {
+        for (byte, _) in text.match_indices(scheme) {
+            let start = text[..byte].chars().count();
+            let mut end = start + line[start..].iter().take_while(|c| !stop(**c)).count();
+            // Trailing sentence punctuation, and a closing bracket the URL didn't open.
+            while end > start {
+                let c = line[end - 1];
+                let open = match c { ')' => '(', ']' => '[', _ => '\0' };
+                let unbalanced = open != '\0' && line[start..end].iter().filter(|x| **x == open).count() < line[start..end].iter().filter(|x| **x == c).count();
+                if matches!(c, '.' | ',' | ';' | ':' | '!' | '?') || unbalanced {
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            if (start..end).contains(&at) && end - start > scheme.len() {
+                return Some(line[start..end].iter().collect());
+            }
+        }
+    }
+    None
 }
 
 fn human(secs: f64) -> String {
@@ -1432,6 +1518,64 @@ mod activity_and_image_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(n, 1, "the pane shows the image");
+    }
+
+    #[test]
+    fn clicks_reach_a_program_that_tracks_the_mouse() {
+        let theme = crate::theme::all().remove(0);
+        // Turns on mouse tracking in SGR format, then shows what it reads.
+        let cmd = r"printf '\033[?1000h\033[?1006h'; stty raw -echo; head -c 18 | cat -v; sleep 2";
+        let mut t = Term::spawn(Spawn { id: 1, cwd: "/", rows: 24, cols: 80, command: Some(cmd), ssh: None, hold: false, snapshot: None, resume: None, theme: &theme, ctx: egui::Context::default() }).unwrap();
+        let start = std::time::Instant::now();
+        let screen = |t: &mut Term| t.frame(|_| false).rows.iter().map(|r| r.iter().map(|c| c.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        let mut sent = false;
+        while start.elapsed() < std::time::Duration::from_secs(4) {
+            t.pump(start.elapsed().as_secs_f64());
+            if !sent && t.mouse_tracking() {
+                std::thread::sleep(std::time::Duration::from_millis(200)); // stty has run
+                t.mouse(mouse::Action::Press, Some(mouse::Button::Left), Mods::empty(), 2, 1, true);
+                t.mouse(mouse::Action::Release, Some(mouse::Button::Left), Mods::empty(), 2, 1, false);
+                sent = true;
+            }
+            if screen(&mut t).contains("^[[<0;3;2M^[[<0;3;2m") {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("program saw: {}", screen(&mut t));
+    }
+
+    #[test]
+    fn links_are_found_where_clicked() {
+        let l = |s: &str, at: usize| url_in(&s.chars().collect::<Vec<_>>(), at);
+        let s = "see https://example.com/a_(b). now";
+        assert_eq!(l(s, 10).as_deref(), Some("https://example.com/a_(b)"));
+        assert_eq!(l(s, 2), None);
+        assert_eq!(l("(https://x.io/y) ok", 5).as_deref(), Some("https://x.io/y"));
+        assert_eq!(l("mail mailto:a@b.c.", 8).as_deref(), Some("mailto:a@b.c"));
+        // A link a program marked with OSC 8, and a plain URL on screen.
+        let mut vt = Terminal::new(TerminalOptions { cols: 40, rows: 5, max_scrollback: 100 }).unwrap();
+        vt.vt_write(b"\x1b]8;;https://kinglet.example/\x1b\\docs\x1b]8;;\x1b\\ and http://plain.example/x\r\n");
+        let theme = crate::theme::all().remove(0);
+        let mut t = Term::spawn(Spawn { id: 1, cwd: "/", rows: 5, cols: 40, command: Some("sleep 1"), ssh: None, hold: false, snapshot: None, resume: None, theme: &theme, ctx: egui::Context::default() }).unwrap();
+        t.vt = vt;
+        assert_eq!(t.link_at(1, 0).as_deref(), Some("https://kinglet.example/"));
+        assert_eq!(t.link_at(15, 0).as_deref(), Some("http://plain.example/x"));
+        assert_eq!(t.link_at(5, 0), None);
+    }
+
+    #[test]
+    fn programs_can_copy_to_the_clipboard() {
+        let theme = crate::theme::all().remove(0);
+        // "hello kinglet", as Claude Code and `printf '\e]52;c;…'` send it.
+        let cmd = r"printf '\033]52;c;aGVsbG8ga2luZ2xldA==\007'; sleep 1";
+        let mut t = Term::spawn(Spawn { id: 1, cwd: "/", rows: 24, cols: 80, command: Some(cmd), ssh: None, hold: false, snapshot: None, resume: None, theme: &theme, ctx: egui::Context::default() }).unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(3) && t.clipboard.is_none() {
+            t.pump(start.elapsed().as_secs_f64());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(t.clipboard.as_deref(), Some("hello kinglet"));
     }
 
     #[test]

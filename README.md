@@ -33,6 +33,10 @@ close the window.
 - libghostty, Ghostty's terminal core: Kitty keyboard protocol, mouse reporting, bracketed
   paste, scrollback, search, Ghostty's shell integration for bash, zsh and fish.
 - Double click selects a word, triple click a line; the system font picker includes Nerd Fonts.
+- Programs that use the mouse (htop, vim, Claude Code) get clicks and drags; Shift+drag still
+  selects. Ctrl+click opens links in your browser.
+- Programs can copy to your clipboard (OSC 52), over SSH and Rex too; `rex open` on a server
+  opens pages on this computer.
 - **Program status** ([OSC 7501](https://www.superlogical.com/rex/docs/build/program-status)):
   tools that report working, waiting on you, done or failed show it on their tab, their
   session, and the Activity panel.
@@ -52,12 +56,12 @@ close the window.
 
 ## Install
 
-Download `kinglet-0.1.1-linux-x86_64.tar.gz` from the
+Download `kinglet-0.1.2-linux-x86_64.tar.gz` from the
 [releases page](../../releases), then:
 
 ```sh
-tar xzf kinglet-0.1.1-linux-x86_64.tar.gz
-cd kinglet-0.1.1
+tar xzf kinglet-0.1.2-linux-x86_64.tar.gz
+cd kinglet-0.1.2
 ./install-linux.sh
 ```
 
@@ -86,7 +90,7 @@ cd kinglet
   the sidebar. Setting up a server is covered in
   [Installing Rex on Linux](https://www.superlogical.com/rex/docs/linux/installation).
 - **Command palette**: Ctrl+Shift+P runs any action, yours from `init.lua` included.
-- **Shortcuts**: F1 lists them all. Right-click a pane for split, new tab, copy and paste.
+- **Shortcuts**: F1 lists them all; click one and press new keys to change it. Right-click a pane for split, new tab, copy and paste.
 - **Settings** (Ctrl+,): theme, terminal font and size, startup command.
 
 ### Common shortcuts
