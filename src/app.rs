@@ -163,6 +163,13 @@ impl RexServer {
 }
 
 type ConnResult = (String, String, String, std::io::Result<rex::DataConn>);
+
+struct Retry {
+    target: rex::Target,
+    attempt: u32,
+    at: f64,
+    why: String,
+}
 type CtlResult = (String, rex::Target, bool, std::io::Result<(Arc<rex::Control>, std::sync::mpsc::Receiver<rex::Incoming>)>);
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
@@ -727,6 +734,11 @@ pub struct RexApp {
     conn_ch: (std::sync::mpsc::Sender<ConnResult>, std::sync::mpsc::Receiver<ConnResult>),
     ctl_ch: (std::sync::mpsc::Sender<CtlResult>, std::sync::mpsc::Receiver<CtlResult>),
     connecting: std::collections::HashSet<String>,
+    /// Hosts that couldn't be reached: why, and when to try again (never, for one the person
+    /// asked for; they retry from the Hosts list).
+    retry: HashMap<String, Retry>,
+    /// Connections in flight that were disconnected meanwhile: dropped when they arrive.
+    cancelled: std::collections::HashSet<String>,
     /// Images (Kitty graphics) on screen: (pane, image id, generation) → texture.
     textures: HashMap<(BlockId, u32, u64), egui::TextureHandle>,
 }
@@ -775,6 +787,8 @@ impl RexApp {
             conn_ch: std::sync::mpsc::channel(),
             ctl_ch: std::sync::mpsc::channel(),
             connecting: Default::default(),
+            retry: HashMap::new(),
+            cancelled: Default::default(),
             textures: HashMap::new(),
         };
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -896,22 +910,10 @@ impl RexApp {
         let tx = self.ctl_ch.0.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let mut attempt = 0;
-            loop {
-                let c2 = ctx.clone();
-                let r = rex::Control::connect(&target, move || c2.request_repaint());
-                let retry = !create && matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::NotConnected);
-                // Only the first failure is reported; later ones would repeat it.
-                if attempt == 0 || !retry {
-                    let _ = tx.send((name.clone(), target.clone(), create, r));
-                    ctx.request_repaint();
-                }
-                if !retry {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_secs(rex::backoff(attempt)));
-                attempt += 1;
-            }
+            let c2 = ctx.clone();
+            let r = rex::Control::connect(&target, move || c2.request_repaint());
+            let _ = tx.send((name, target, create, r));
+            ctx.request_repaint();
         });
     }
 
@@ -1068,10 +1070,17 @@ impl RexApp {
 
     /// Answers and events from every Rex server.
     fn pump_rex(&mut self) {
+        let now = self.ctx.input(|i| i.time);
         while let Ok((name, target, create, r)) = self.ctl_ch.1.try_recv() {
-            let retrying = !create && matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::NotConnected);
-            if !retrying {
-                self.connecting.remove(&name);
+            self.connecting.remove(&name);
+            if self.cancelled.remove(&name) && !create {
+                if let Ok((ctl, _)) = r {
+                    ctl.close();
+                }
+                continue;
+            }
+            if r.is_ok() {
+                self.retry.remove(&name);
             }
             match r {
                 // Already connected (a retry and a request crossed): use the connection there is.
@@ -1097,9 +1106,16 @@ impl RexApp {
                     self.servers.push(sv);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotConnected => {
-                    let ctx = self.ctx.clone();
-                    let more = if retrying { "; Kinglet keeps trying and shows its sessions when it's back" } else { "" };
-                    self.notice(&ctx, format!("Can't connect to {name}: {e}{more}"));
+                    // A saved host is tried again by itself; one the person asked for waits for
+                    // them (Retry in the Hosts list).
+                    let attempt = self.retry.get(&name).map_or(0, |r| r.attempt);
+                    let at = if create { f64::INFINITY } else { now + rex::backoff(attempt) as f64 };
+                    if attempt == 0 {
+                        let ctx = self.ctx.clone();
+                        let more = if create { "" } else { "; Kinglet keeps trying" };
+                        self.notice(&ctx, format!("Can't connect to {name}: {e}{more}"));
+                    }
+                    self.retry.insert(name.clone(), Retry { target, attempt: attempt + 1, at, why: e.to_string() });
                 }
                 Err(e) if create => {
                     // No Rex server there: a plain SSH session instead.
@@ -1245,31 +1261,96 @@ impl RexApp {
                 }
             }
             if let Some(why) = closed {
-                // Its sessions keep running there; they come back when the host is opened again.
                 let ctx = self.ctx.clone();
                 self.notice(&ctx, format!("Lost the connection to {name} ({why})"));
-                let gone: Vec<usize> = (0..self.sessions.len()).filter(|k| self.sessions[*k].rex.as_ref().is_some_and(|r| r.server == name)).collect();
-                for k in gone.into_iter().rev() {
-                    for w in self.sessions[k].windows.clone() {
-                        let mut l = Vec::new();
-                        w.leaves(&mut l);
-                        for b in l {
-                            self.terms.remove(&b);
-                        }
-                    }
-                    self.sessions.remove(k);
-                }
-                self.streams.clear();
-                if self.sessions.is_empty() {
-                    self.new_session(None);
-                }
-                self.current = self.current.min(self.sessions.len() - 1);
-                self.servers.remove(i);
+                self.drop_server(i);
                 continue;
             }
             i += 1;
         }
         self.sync_rex_focus();
+    }
+
+    /// Takes a server's sessions off screen; they keep running there and come back when the
+    /// host is connected again.
+    fn drop_server(&mut self, i: usize) {
+        let name = self.servers[i].name.clone();
+        let gone: Vec<usize> = (0..self.sessions.len()).filter(|k| self.sessions[*k].rex.as_ref().is_some_and(|r| r.server == name)).collect();
+        for k in gone.into_iter().rev() {
+            for w in self.sessions[k].windows.clone() {
+                let mut l = Vec::new();
+                w.leaves(&mut l);
+                for b in l {
+                    self.terms.remove(&b);
+                    if let Some(bid) = self.server_id_of(b) {
+                        self.streams.remove(&bid);
+                    }
+                }
+            }
+            self.sessions.remove(k);
+        }
+        if self.sessions.is_empty() {
+            self.new_session(None);
+        }
+        self.current = self.current.min(self.sessions.len() - 1);
+        self.servers.remove(i);
+    }
+
+    /// Hosts the Hosts list shows: saved ones, connected servers, and ones that failed.
+    fn host_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.servers.iter().map(|s| s.name.clone()).collect();
+        for n in self.settings.hosts.iter().map(|h| &h.name).chain(self.retry.keys()).chain(self.connecting.iter()) {
+            if !out.contains(n) {
+                out.push(n.clone());
+            }
+        }
+        out
+    }
+
+    /// Connect, or try again now: a dropped connection stops waiting, a failed one retries.
+    fn host_retry(&mut self, name: &str) {
+        if let Some(sv) = self.servers.iter().find(|s| s.name == name) {
+            sv.ctl.retry_now();
+        } else if let Some(r) = self.retry.remove(name) {
+            self.retry.insert(name.to_string(), Retry { at: 0.0, ..r });
+        } else if let Some(h) = self.settings.hosts.iter().find(|h| h.name == name).cloned() {
+            self.cancelled.remove(name);
+            self.rex_connect(h.name, rex::Target::Ssh(h.address), false);
+        }
+    }
+
+    /// Stops using a host: its connection closes and nothing retries. Its sessions keep running there.
+    fn host_disconnect(&mut self, name: &str) {
+        self.retry.remove(name);
+        if self.connecting.remove(name) {
+            self.cancelled.insert(name.to_string());
+        }
+        if let Some(i) = self.servers.iter().position(|s| s.name == name) {
+            self.servers[i].ctl.close();
+            self.drop_server(i);
+        }
+    }
+
+    /// Disconnects and forgets a saved host, so it isn't connected at start.
+    fn host_forget(&mut self, name: &str) {
+        self.host_disconnect(name);
+        self.settings.hosts.retain(|h| h.name != name);
+        self.save();
+    }
+
+    /// Retries whose time has come.
+    fn run_retries(&mut self, now: f64) {
+        let due: Vec<(String, rex::Target)> = self.retry.iter().filter(|(_, r)| r.at <= now).map(|(n, r)| (n.clone(), r.target.clone())).collect();
+        for (name, target) in due {
+            if let Some(r) = self.retry.get_mut(&name) {
+                r.at = f64::INFINITY; // in flight; the answer sets the next time
+            }
+            self.rex_connect(name, target, false);
+        }
+        // Wake up for the next one even when nothing else happens.
+        if let Some(next) = self.retry.values().map(|r| r.at).filter(|a| a.is_finite()).reduce(f64::min) {
+            self.ctx.request_repaint_after(std::time::Duration::from_secs_f64((next - now).max(0.0)));
+        }
     }
 
     fn rex_event(&mut self, server: &str, ev: &serde_json::Value) {
@@ -2489,6 +2570,71 @@ impl RexApp {
         }
     }
 
+    /// Every host with its connection state, and buttons to retry, disconnect or forget it.
+    fn hosts_list(&mut self, ui: &mut egui::Ui, th: &Theme, time: f64) {
+        let names = self.host_names();
+        if names.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("HOSTS").size(11.0).color(th.muted()).strong());
+        if self.retry.values().any(|r| r.at.is_finite()) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1)); // the countdown
+        }
+        let mut todo: Option<(&str, String)> = None;
+        for name in names {
+            let server = self.servers.iter().find(|s| s.name == name);
+            let (state, color, can_retry, can_close) = if let Some(sv) = server {
+                if sv.down { ("reconnecting…".to_string(), th.ansi[3], true, true) } else { ("connected".to_string(), th.ansi[2], false, true) }
+            } else if self.connecting.contains(&name) {
+                ("connecting…".to_string(), th.ansi[3], false, true)
+            } else if let Some(r) = self.retry.get(&name) {
+                let state = if r.at.is_finite() { format!("retrying in {}s", (r.at - time).max(0.0).ceil()) } else { "can't connect".to_string() };
+                (state, th.ansi[1], true, r.at.is_finite())
+            } else {
+                ("not connected".to_string(), th.muted(), true, false)
+            };
+            let why = self.retry.get(&name).map(|r| r.why.clone());
+            // Buttons first, from the right, so a long state cuts off instead of widening the sidebar.
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if can_close && ui.add(egui::Button::new("✕").frame(false)).on_hover_text("Disconnect (its sessions keep running there)").clicked() {
+                        todo = Some(("close", name.clone()));
+                    }
+                    if can_retry && ui.add(egui::Button::new("↻").frame(false)).on_hover_text(if server.is_some() || self.retry.contains_key(&name) { "Retry now" } else { "Connect" }).clicked() {
+                        todo = Some(("retry", name.clone()));
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, color);
+                        let l = ui.add(egui::Label::new(egui::RichText::new(&name).size(12.5)).sense(Sense::click())).on_hover_text("Right-click for Connect, Disconnect, Forget");
+                        let st = ui.add(egui::Label::new(egui::RichText::new(&state).size(11.0).color(color)).truncate());
+                        if let Some(w) = &why {
+                            st.on_hover_text(w);
+                        }
+                        l.context_menu(|ui| {
+                            if ui.button("Connect / Retry Now").clicked() {
+                                todo = Some(("retry", name.clone()));
+                            }
+                            if ui.button("Disconnect").clicked() {
+                                todo = Some(("close", name.clone()));
+                            }
+                            if self.settings.hosts.iter().any(|h| h.name == name) && ui.button("Forget Host").clicked() {
+                                todo = Some(("forget", name.clone()));
+                            }
+                        });
+                    });
+                });
+            });
+        }
+        match todo {
+            Some(("retry", n)) => self.host_retry(&n),
+            Some(("close", n)) => self.host_disconnect(&n),
+            Some(("forget", n)) => self.host_forget(&n),
+            _ => {}
+        }
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let th = self.theme().clone();
         let time = ctx.input(|i| i.time);
@@ -2520,6 +2666,7 @@ impl RexApp {
         {
             self.run(ctx, "session.new.on_host");
         }
+        self.hosts_list(ui, &th, time);
         ui.add_space(4.0);
         let mut action: Option<Box<dyn FnOnce(&mut RexApp)>> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -3763,6 +3910,7 @@ impl eframe::App for RexApp {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
 
+        self.run_retries(now);
         self.pump_rex();
 
         // Output from every shell, then panes whose shell ended close (as in most terminals).
@@ -4026,10 +4174,20 @@ mod live_stream_tests {
         assert!(pump_until(&mut app, 30, |a| a.notice.as_ref().is_some_and(|n| n.0.starts_with("Can't connect"))), "told");
         assert_eq!(app.sessions.len(), sessions, "no session opened");
         assert!(!app.connecting.contains(&host));
-        // A saved host: tried again in the background.
+        assert!(app.retry.get(&host).is_some_and(|r| r.at.is_infinite()), "waits for Retry");
+        // Retry now tries again, without retrying by itself afterwards.
+        app.host_retry(&host);
+        app.run_retries(app.ctx.input(|i| i.time));
+        assert!(app.connecting.contains(&host), "trying");
+        assert!(pump_until(&mut app, 30, |a| !a.connecting.contains(&host)), "answered");
+        assert!(app.retry.get(&host).is_some_and(|r| r.attempt == 2));
+        // A saved host: tried again in the background, until disconnected.
+        app.retry.clear();
         app.rex_connect(host.clone(), rex::Target::Ssh(host.clone()), false);
         assert!(pump_until(&mut app, 30, |a| a.notice.as_ref().is_some_and(|n| n.0.contains("keeps trying"))), "told it keeps trying");
-        assert!(app.connecting.contains(&host), "still trying");
+        assert!(app.retry.get(&host).is_some_and(|r| r.at.is_finite()), "tries again by itself");
+        app.host_disconnect(&host);
+        assert!(app.retry.is_empty() && !app.connecting.contains(&host), "stopped");
     }
 
     #[test]

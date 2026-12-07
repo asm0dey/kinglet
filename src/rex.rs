@@ -245,6 +245,8 @@ pub struct Control {
     target: Target,
     token: Mutex<Option<String>>,
     closing: std::sync::atomic::AtomicBool,
+    /// Set by "Retry now": the reconnect loop stops waiting.
+    retry_now: std::sync::atomic::AtomicBool,
     next: AtomicU64,
     writes: Mutex<Writes>,
     pub client_id: Mutex<Option<String>>,
@@ -261,6 +263,7 @@ impl Control {
             target: target.clone(),
             token: Mutex::new(welcome["client"]["reconnect_token"].as_str().map(str::to_string)),
             closing: std::sync::atomic::AtomicBool::new(false),
+            retry_now: std::sync::atomic::AtomicBool::new(false),
             next: AtomicU64::new(1),
             writes: Mutex::new(Writes::default()),
             client_id: Mutex::new(welcome["client"]["id"].as_str().map(str::to_string)),
@@ -318,6 +321,11 @@ impl Control {
         if let Some(c) = self.child.lock().unwrap().as_mut() {
             let _ = c.kill();
         }
+    }
+
+    /// While reconnecting: try again now instead of after the wait.
+    pub fn retry_now(&self) {
+        self.retry_now.store(true, Ordering::SeqCst);
     }
 
     pub fn close(&self) {
@@ -379,7 +387,10 @@ fn reader_loop(mut r: WsReader, ctl: Arc<Control>, tx: Sender<Incoming>, wake: i
                 wake();
                 let mut attempt = 0;
                 loop {
-                    std::thread::sleep(std::time::Duration::from_secs(backoff(attempt)));
+                    let wake_at = std::time::Instant::now() + std::time::Duration::from_secs(backoff(attempt));
+                    while std::time::Instant::now() < wake_at && !ctl.retry_now.swap(false, Ordering::SeqCst) && !ctl.closing.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                     if ctl.closing.load(Ordering::SeqCst) {
                         return;
                     }
