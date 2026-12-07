@@ -2887,6 +2887,14 @@ impl RexApp {
             // A program that asked for the mouse gets clicks, drags and motion; Shift keeps
             // them for selecting text, as in Ghostty.
             let grabbed = t.mouse_tracking() && !ui.input(|i| i.modifiers.shift);
+            // Ctrl+click opens a link in the default browser, whether or not a program has the mouse.
+            let link = if ui.input(|i| i.modifiers.ctrl) { resp.hover_pos().map(cell_at).and_then(|(x, y)| t.link_at(x, y)) } else { None };
+            if link.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    open_link(link.clone().unwrap());
+                }
+            }
             if grabbed {
                 use ghostty_vt::mouse::{Action, Button};
                 for e in ui.input(|i| i.events.clone()) {
@@ -2899,7 +2907,7 @@ impl RexApp {
                                 _ => continue,
                             };
                             let (x, y) = cell_at(pos);
-                            if pressed && resp.hovered() {
+                            if pressed && resp.hovered() && link.is_none() {
                                 self.mouse_down = Some((id, b));
                                 t.mouse(Action::Press, Some(b), term::mods(modifiers), x, y as u16, true);
                             } else if !pressed && self.mouse_down.is_some_and(|(d, _)| d == id) {
@@ -2937,7 +2945,7 @@ impl RexApp {
                     copy_text(text);
                 }
             }
-            if resp.clicked() && !grabbed {
+            if resp.clicked() && !grabbed && link.is_none() {
                 t.select(None, (0, 0));
             }
             // Double click selects a word, triple click a line.
@@ -3919,6 +3927,14 @@ fn with_clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Option<T>) -> Op
         *c = arboard::Clipboard::new().ok();
     }
     f(c.as_mut()?)
+}
+
+/// Opens a link with the desktop's default handler (a browser for web links).
+fn open_link(url: String) {
+    // Waited for on its own thread so the finished process doesn't linger.
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("xdg-open").arg(&url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    });
 }
 
 fn copy_text(text: String) {

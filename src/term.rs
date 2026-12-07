@@ -909,6 +909,38 @@ impl Term {
         self.selected_text()
     }
 
+    /// The link at viewport cell (x, y): one a program marked (OSC 8), else a URL in the text.
+    pub fn link_at(&self, x: u16, y: u32) -> Option<String> {
+        let at = |col: u16| self.vt.grid_ref(Point::Viewport(PointCoordinate { x: col, y })).ok();
+        let r = at(x)?;
+        let mut buf = vec![0u8; 2048];
+        let n = match r.hyperlink_uri(&mut buf) {
+            Err(ghostty_vt::Error::OutOfSpace { required }) => {
+                buf.resize(required, 0);
+                r.hyperlink_uri(&mut buf).unwrap_or(0)
+            }
+            n => n.unwrap_or(0),
+        };
+        let link = if n > 0 {
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        } else {
+            // shortcut: a URL wrapped onto the next row isn't joined; join wrapped rows if it matters.
+            let (mut line, mut cols) = (Vec::new(), Vec::new());
+            let mut g = ['\0'; 16];
+            for c in 0..self.size.1 {
+                let n = at(c).and_then(|r| r.graphemes(&mut g).ok()).unwrap_or(0);
+                for ch in if n == 0 { &[' '][..] } else { &g[..n] } {
+                    line.push(*ch);
+                    cols.push(c);
+                }
+            }
+            url_in(&line, cols.iter().position(|c| *c == x)?)?
+        };
+        // Only what a browser or mail program handles; nothing that could run a local file.
+        let scheme = link.split(':').next()?.to_ascii_lowercase();
+        matches!(scheme.as_str(), "http" | "https" | "mailto" | "ftp").then_some(link)
+    }
+
     pub fn select_all(&mut self) {
         if let Ok(Some(sel)) = self.vt.select_all() {
             let _ = self.vt.set_selection(Some(&sel));
@@ -1117,6 +1149,33 @@ fn to_rgba(img: &ghostty_vt::kitty::graphics::Image<'_>, w: usize, h: usize) -> 
         _ => return None,
     };
     Some(out)
+}
+
+/// The URL in `line` that covers character `at`, without trailing punctuation.
+fn url_in(line: &[char], at: usize) -> Option<String> {
+    let text: String = line.iter().collect();
+    let stop = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '|');
+    for scheme in ["https://", "http://", "ftp://", "mailto:"] {
+        for (byte, _) in text.match_indices(scheme) {
+            let start = text[..byte].chars().count();
+            let mut end = start + line[start..].iter().take_while(|c| !stop(**c)).count();
+            // Trailing sentence punctuation, and a closing bracket the URL didn't open.
+            while end > start {
+                let c = line[end - 1];
+                let open = match c { ')' => '(', ']' => '[', _ => '\0' };
+                let unbalanced = open != '\0' && line[start..end].iter().filter(|x| **x == open).count() < line[start..end].iter().filter(|x| **x == c).count();
+                if matches!(c, '.' | ',' | ';' | ':' | '!' | '?') || unbalanced {
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            if (start..end).contains(&at) && end - start > scheme.len() {
+                return Some(line[start..end].iter().collect());
+            }
+        }
+    }
+    None
 }
 
 fn human(secs: f64) -> String {
@@ -1468,6 +1527,25 @@ mod activity_and_image_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("program saw: {}", screen(&mut t));
+    }
+
+    #[test]
+    fn links_are_found_where_clicked() {
+        let l = |s: &str, at: usize| url_in(&s.chars().collect::<Vec<_>>(), at);
+        let s = "see https://example.com/a_(b). now";
+        assert_eq!(l(s, 10).as_deref(), Some("https://example.com/a_(b)"));
+        assert_eq!(l(s, 2), None);
+        assert_eq!(l("(https://x.io/y) ok", 5).as_deref(), Some("https://x.io/y"));
+        assert_eq!(l("mail mailto:a@b.c.", 8).as_deref(), Some("mailto:a@b.c"));
+        // A link a program marked with OSC 8, and a plain URL on screen.
+        let mut vt = Terminal::new(TerminalOptions { cols: 40, rows: 5, max_scrollback: 100 }).unwrap();
+        vt.vt_write(b"\x1b]8;;https://kinglet.example/\x1b\\docs\x1b]8;;\x1b\\ and http://plain.example/x\r\n");
+        let theme = crate::theme::all().remove(0);
+        let mut t = Term::spawn(Spawn { id: 1, cwd: "/", rows: 5, cols: 40, command: Some("sleep 1"), ssh: None, hold: false, snapshot: None, resume: None, theme: &theme, ctx: egui::Context::default() }).unwrap();
+        t.vt = vt;
+        assert_eq!(t.link_at(1, 0).as_deref(), Some("https://kinglet.example/"));
+        assert_eq!(t.link_at(15, 0).as_deref(), Some("http://plain.example/x"));
+        assert_eq!(t.link_at(5, 0), None);
     }
 
     #[test]
