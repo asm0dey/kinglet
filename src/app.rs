@@ -154,7 +154,7 @@ impl RexServer {
     fn request_keymap(&mut self) {
         // The actions this app performs itself, so bindings to them resolve on the server.
         let mut actions: Vec<serde_json::Value> = ACTIONS.iter().map(|(n, t, g)| serde_json::json!({"name": n, "kind": "client", "title": t, "category": g})).collect();
-        for (n, t) in [("pane.split", "Split Pane"), ("pane.focus", "Focus Pane"), ("pane.move", "Move Pane"), ("pane.resize", "Resize Pane"), ("client.tab.goto", "Go to Tab"), ("pane.float", "Float Pane"), ("pane.new_floating", "New Floating Pane"), ("pane.minimize_floating", "Minimize Floating Window"), ("pane.minimize_all_floating", "Minimize All Floating Windows")] {
+        for (n, t) in [("pane.split", "Split Pane"), ("pane.focus", "Focus Pane"), ("pane.move", "Move Pane"), ("pane.resize", "Resize Pane"), ("client.tab.goto", "Go to Tab"), ("pane.float", "Float Pane"), ("pane.new_floating", "New Floating Pane"), ("pane.minimize_floating", "Minimize Floating Window"), ("pane.minimize_all_floating", "Minimize All Floating Windows"), ("client.url.open", "Open URL")] {
             actions.push(serde_json::json!({"name": n, "kind": "client", "title": t}));
         }
         let id = self.ctl.request("client.keymap", serde_json::json!({"actions": actions, "server_actions": "all"}));
@@ -1316,6 +1316,14 @@ impl RexApp {
     /// Runs one of this app's actions by its Rex name and arguments, for a key binding, a
     /// `rex.client.queue` or a `client.perform`. False when there's no such action.
     fn perform_client_action(&mut self, ctx: &egui::Context, name: &str, args: &serde_json::Value) -> bool {
+        // `rex open` and $BROWSER (rex-open) on the server: the page opens here, on this computer.
+        if name == "client.url.open" {
+            let url = args["url"].as_str().filter(|u| term::openable(u));
+            if let Some(u) = url {
+                open_link(u.to_string());
+            }
+            return url.is_some();
+        }
         let dir = args["direction"].as_str();
         let mapped = match (name, dir) {
             ("pane.split", d) => format!("pane.split.{}", d.unwrap_or("auto")),
@@ -3745,6 +3753,9 @@ impl eframe::App for RexApp {
             t.watched = on_screen.contains(id);
             if t.pump(now) && t.exited {
                 exited.push(*id);
+            }
+            if let Some(text) = t.clipboard.take() {
+                copy_text(text);
             }
             if t.status_changed_at == now {
                 became_unread.push(*id);

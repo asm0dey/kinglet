@@ -219,6 +219,8 @@ pub struct Term {
     last_output: f64,
     /// The app says whether the person is looking at this pane; output elsewhere is activity.
     pub watched: bool,
+    /// Text the program put on the clipboard (OSC 52), for the app to copy locally.
+    pub clipboard: Option<String>,
 }
 
 pub struct RexIo {
@@ -445,6 +447,7 @@ impl Term {
             command_started: None,
             last_output: 0.0,
             watched: false,
+            clipboard: None,
         })
     }
 
@@ -501,6 +504,7 @@ impl Term {
             command_started: None,
             last_output: 0.0,
             watched: false,
+            clipboard: None,
             rex: Some(RexIo { ctl, session, block, conn, snap: Some(Vec::new()), apc: crate::rex::ApcScanner::default() }),
         })
     }
@@ -631,6 +635,14 @@ impl Term {
                     let record = status::Record { state: status::State::Done, kind: None, progress: None, app: None, title: clean(title), msg: clean(body), seq: self.status_seq };
                     self.status.apply(status::Report::Set { id: "notification".into(), record });
                     self.status_changed_at = now;
+                }
+                // OSC 52 and friends: what Claude Code, vim, tmux and others use to copy, also
+                // over SSH. shortcut: the primary/selection clipboards are ignored; add them if asked.
+                ghostty_vt::Event::ClipboardWrite(w) if w.location == ghostty_vt::terminal::ClipboardLocation::Standard => {
+                    let text = w.contents.iter().find(|c| c.mime.starts_with("text/plain")).or(w.contents.first());
+                    if let Some(text) = text.map(|c| String::from_utf8_lossy(&c.data).into_owned()).filter(|t| !t.is_empty()) {
+                        self.clipboard = Some(text);
+                    }
                 }
                 ghostty_vt::Event::PwdChanged(p) => {
                     let p = p.strip_prefix("file://").map(|r| r.find('/').map(|i| percent_decode(&r[i..])).unwrap_or_default()).unwrap_or(p);
@@ -936,9 +948,7 @@ impl Term {
             }
             url_in(&line, cols.iter().position(|c| *c == x)?)?
         };
-        // Only what a browser or mail program handles; nothing that could run a local file.
-        let scheme = link.split(':').next()?.to_ascii_lowercase();
-        matches!(scheme.as_str(), "http" | "https" | "mailto" | "ftp").then_some(link)
+        openable(&link).then_some(link)
     }
 
     pub fn select_all(&mut self) {
@@ -1149,6 +1159,12 @@ fn to_rgba(img: &ghostty_vt::kitty::graphics::Image<'_>, w: usize, h: usize) -> 
         _ => return None,
     };
     Some(out)
+}
+
+/// Only what a browser or mail program handles; nothing that could run a local file.
+pub fn openable(url: &str) -> bool {
+    let scheme = url.split(':').next().unwrap_or_default().to_ascii_lowercase();
+    matches!(scheme.as_str(), "http" | "https" | "mailto" | "ftp")
 }
 
 /// The URL in `line` that covers character `at`, without trailing punctuation.
@@ -1546,6 +1562,20 @@ mod activity_and_image_tests {
         assert_eq!(t.link_at(1, 0).as_deref(), Some("https://kinglet.example/"));
         assert_eq!(t.link_at(15, 0).as_deref(), Some("http://plain.example/x"));
         assert_eq!(t.link_at(5, 0), None);
+    }
+
+    #[test]
+    fn programs_can_copy_to_the_clipboard() {
+        let theme = crate::theme::all().remove(0);
+        // "hello kinglet", as Claude Code and `printf '\e]52;c;…'` send it.
+        let cmd = r"printf '\033]52;c;aGVsbG8ga2luZ2xldA==\007'; sleep 1";
+        let mut t = Term::spawn(Spawn { id: 1, cwd: "/", rows: 24, cols: 80, command: Some(cmd), ssh: None, hold: false, snapshot: None, resume: None, theme: &theme, ctx: egui::Context::default() }).unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(3) && t.clipboard.is_none() {
+            t.pump(start.elapsed().as_secs_f64());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(t.clipboard.as_deref(), Some("hello kinglet"));
     }
 
     #[test]
