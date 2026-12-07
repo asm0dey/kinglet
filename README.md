@@ -89,6 +89,9 @@ cd kinglet
   your SSH config, or type `ssh://user@host`. If the host runs Rex, all its sessions appear in
   the sidebar. Setting up a server is covered in
   [Installing Rex on Linux](https://www.superlogical.com/rex/docs/linux/installation).
+- **Hosts**: the HOSTS list in the sidebar shows each server's connection. ↻ connects or retries
+  now, ✕ disconnects (sessions keep running there), right-click a host to forget it. A saved
+  host that can't be reached is retried in the background.
 - **Command palette**: Ctrl+Shift+P runs any action, yours from `init.lua` included.
 - **Shortcuts**: F1 lists them all; click one and press new keys to change it. Right-click a pane for split, new tab, copy and paste.
 - **Settings** (Ctrl+,): theme, terminal font and size, startup command.

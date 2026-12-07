@@ -65,7 +65,9 @@ fn base(address: &str) -> Option<Vec<String>> {
     let (target, port) = parse(address)?;
     let ctl = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
     let mut v: Vec<String> = vec!["ssh".into()];
-    for o in ["ControlMaster=auto", &format!("ControlPath={ctl}/rex-ssh-%C"), "ControlPersist=60"] {
+    // A host that's off gives up after 15 s instead of the system's minutes; a dead network is
+    // noticed within a minute, so the connection is retried.
+    for o in ["ControlMaster=auto", &format!("ControlPath={ctl}/rex-ssh-%C"), "ControlPersist=60", "ConnectTimeout=15", "ServerAliveInterval=15", "ServerAliveCountMax=3"] {
         v.push("-o".into());
         v.push(o.to_string());
     }

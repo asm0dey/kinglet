@@ -39,13 +39,15 @@ struct Stream {
     r: Reader,
     w: Writer,
     child: Option<std::process::Child>,
+    /// The end of ssh's error output, to say why a connection failed.
+    err: Arc<Mutex<String>>,
 }
 
 fn open(target: &Target) -> std::io::Result<Stream> {
     match target {
         Target::Local(p) => {
             let s = std::os::unix::net::UnixStream::connect(p)?;
-            Ok(Stream { r: Box::new(s.try_clone()?), w: Box::new(s), child: None })
+            Ok(Stream { r: Box::new(s.try_clone()?), w: Box::new(s), child: None, err: Default::default() })
         }
         Target::Ssh(addr) => {
             let argv = crate::ssh::rex_argv(addr).ok_or_else(|| std::io::Error::other(format!("“{addr}” isn't an SSH address")))?;
@@ -53,11 +55,26 @@ fn open(target: &Target) -> std::io::Result<Stream> {
                 .args(&argv[1..])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
                 .spawn()?;
             let r = child.stdout.take().unwrap();
             let w = child.stdin.take().unwrap();
-            Ok(Stream { r: Box::new(r), w: Box::new(w), child: Some(child) })
+            // Drained all along so ssh never blocks on it; the last 2 KiB are kept.
+            let err: Arc<Mutex<String>> = Default::default();
+            let (mut e, keep) = (child.stderr.take().unwrap(), err.clone());
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                while let Ok(n @ 1..) = e.read(&mut buf) {
+                    let mut k = keep.lock().unwrap();
+                    k.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if k.len() > 2048 {
+                        let cut = k.len() - 2048;
+                        let cut = (cut..k.len()).find(|i| k.is_char_boundary(*i)).unwrap_or(0);
+                        k.drain(..cut);
+                    }
+                }
+            });
+            Ok(Stream { r: Box::new(r), w: Box::new(w), child: Some(child), err })
         }
     }
 }
@@ -174,7 +191,19 @@ fn ws_connect(target: &Target, path: &str, subprotocol: &str) -> std::io::Result
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
         if s.r.read(&mut b)? == 0 {
-            return Err(std::io::Error::other(if head.is_empty() { "no Rex server answered (is rex installed and on PATH there?)".to_string() } else { String::from_utf8_lossy(&head).into_owned() }));
+            if !head.is_empty() {
+                return Err(std::io::Error::other(String::from_utf8_lossy(&head).into_owned()));
+            }
+            // ssh exits with 255 for its own failures (host unknown or down, login refused);
+            // anything else means it got there and no Rex server answered.
+            let code = s.child.as_mut().and_then(|c| c.wait().ok()).and_then(|st| st.code());
+            std::thread::sleep(std::time::Duration::from_millis(50)); // the last of stderr
+            let why = s.err.lock().unwrap().lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string();
+            return Err(if code == Some(255) {
+                std::io::Error::new(std::io::ErrorKind::NotConnected, if why.is_empty() { "ssh couldn't connect".to_string() } else { why })
+            } else {
+                std::io::Error::other("no Rex server answered (is rex installed and on PATH there?)")
+            });
         }
         head.push(b[0]);
         if head.len() > 16384 {
@@ -216,6 +245,8 @@ pub struct Control {
     target: Target,
     token: Mutex<Option<String>>,
     closing: std::sync::atomic::AtomicBool,
+    /// Set by "Retry now": the reconnect loop stops waiting.
+    retry_now: std::sync::atomic::AtomicBool,
     next: AtomicU64,
     writes: Mutex<Writes>,
     pub client_id: Mutex<Option<String>>,
@@ -232,6 +263,7 @@ impl Control {
             target: target.clone(),
             token: Mutex::new(welcome["client"]["reconnect_token"].as_str().map(str::to_string)),
             closing: std::sync::atomic::AtomicBool::new(false),
+            retry_now: std::sync::atomic::AtomicBool::new(false),
             next: AtomicU64::new(1),
             writes: Mutex::new(Writes::default()),
             client_id: Mutex::new(welcome["client"]["id"].as_str().map(str::to_string)),
@@ -289,6 +321,11 @@ impl Control {
         if let Some(c) = self.child.lock().unwrap().as_mut() {
             let _ = c.kill();
         }
+    }
+
+    /// While reconnecting: try again now instead of after the wait.
+    pub fn retry_now(&self) {
+        self.retry_now.store(true, Ordering::SeqCst);
     }
 
     pub fn close(&self) {
@@ -350,7 +387,10 @@ fn reader_loop(mut r: WsReader, ctl: Arc<Control>, tx: Sender<Incoming>, wake: i
                 wake();
                 let mut attempt = 0;
                 loop {
-                    std::thread::sleep(std::time::Duration::from_secs(backoff(attempt)));
+                    let wake_at = std::time::Instant::now() + std::time::Duration::from_secs(backoff(attempt));
+                    while std::time::Instant::now() < wake_at && !ctl.retry_now.swap(false, Ordering::SeqCst) && !ctl.closing.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                     if ctl.closing.load(Ordering::SeqCst) {
                         return;
                     }
@@ -880,6 +920,13 @@ mod live {
     }
 
     /// Runs against a real server: `REX_TEST_HOST=<host> cargo test live -- --ignored --nocapture`.
+    #[test]
+    fn unreachable_hosts_are_told_apart() {
+        let Err(e) = Control::connect(&Target::Ssh("kinglet-test.invalid".into()), || {}) else { panic!("connected to nowhere") };
+        assert_eq!(e.kind(), std::io::ErrorKind::NotConnected, "{e}");
+        assert!(e.to_string().contains("kinglet-test.invalid"), "ssh's own reason: {e}");
+    }
+
     #[test]
     #[ignore]
     fn live_session_roundtrip() {
