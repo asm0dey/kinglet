@@ -764,6 +764,9 @@ pub struct RexApp {
     cancelled: std::collections::HashSet<String>,
     /// Hosts reachable over SSH that run no Rex server: their sessions are plain SSH ones.
     plain: std::collections::HashSet<String>,
+    /// Sessions on Rex servers with no tab yet (server, session id, label): listed so they
+    /// can get a terminal or be closed.
+    empty: Vec<(String, String, String)>,
     /// Images (Kitty graphics) on screen: (pane, image id, generation) → texture.
     textures: HashMap<(BlockId, u32, u64), egui::TextureHandle>,
     update: Update,
@@ -819,6 +822,7 @@ impl RexApp {
             retry: HashMap::new(),
             cancelled: Default::default(),
             plain: Default::default(),
+            empty: Vec::new(),
             textures: HashMap::new(),
             update: Update::None,
             update_ch: std::sync::mpsc::channel(),
@@ -1030,11 +1034,13 @@ impl RexApp {
         let link = RexLink { server: server.to_string(), session_id: sid.clone(), revision: view.revision, sent };
         let id = self.rid(&sid);
         let name = if view.label.is_empty() { "session".to_string() } else { view.label.clone() };
+        self.empty.retain(|(_, s, _)| *s != sid);
         if windows.is_empty() {
             if let Some(i) = old {
                 self.sessions.remove(i);
                 self.current = self.current.min(self.sessions.len().saturating_sub(1));
             }
+            self.empty.push((server.to_string(), sid, name));
             return;
         }
         match old {
@@ -1319,6 +1325,7 @@ impl RexApp {
     /// host is connected again.
     fn drop_server(&mut self, i: usize) {
         let name = self.servers[i].name.clone();
+        self.empty.retain(|(sv, _, _)| *sv != name);
         let gone: Vec<usize> = (0..self.sessions.len()).filter(|k| self.sessions[*k].rex.as_ref().is_some_and(|r| r.server == name)).collect();
         for k in gone.into_iter().rev() {
             for w in self.sessions[k].windows.clone() {
@@ -1554,6 +1561,7 @@ impl RexApp {
             }
             Some("session_destroyed") => {
                 let sid = ev["payload"]["session_id"].as_str().unwrap_or_default();
+                self.empty.retain(|(_, s, _)| s != sid);
                 if let Some(i) = self.sessions.iter().position(|s| s.rex.as_ref().is_some_and(|r| r.session_id == sid)) {
                     for w in self.sessions[i].windows.clone() {
                         let mut l = Vec::new();
@@ -2914,17 +2922,27 @@ impl RexApp {
                     }));
                 }
                 let sid = s.id;
+                // Each runs on this session, as if it were the current one: on a Rex server the
+                // server does it (a new window, destroying the session), so every client sees it.
+                let on_session = |act: &'static str| -> Box<dyn FnOnce(&mut RexApp)> {
+                    Box::new(move |a: &mut RexApp| {
+                        if let Some(i) = a.sessions.iter().position(|x| x.id == sid) {
+                            a.current = i;
+                            let ctx = a.ctx.clone();
+                            a.run(&ctx, act);
+                        }
+                    })
+                };
                 resp.context_menu(|ui| {
+                    if ui.button("New Tab").clicked() {
+                        action = Some(on_session("client.tab.new"));
+                    }
                     if ui.button("Rename Session").clicked() {
                         let name = s.name.clone();
                         action = Some(Box::new(move |a: &mut RexApp| a.overlay = Overlay::Input { title: "Rename Session".into(), text: name, what: Input::RenameSession(sid) }));
                     }
                     if ui.button("Close Session").clicked() {
-                        action = Some(Box::new(move |a: &mut RexApp| {
-                            if let Some(i) = a.sessions.iter().position(|x| x.id == sid) {
-                                a.close_session(i);
-                            }
-                        }));
+                        action = Some(on_session("session.close"));
                     }
                 });
                 if s.collapsed && self.filter.is_empty() {
@@ -2968,6 +2986,41 @@ impl RexApp {
                     }
                 }
                 ui.add_space(4.0);
+            }
+            // Rex sessions without a tab: click for a terminal, right-click to close.
+            for (server, rsid, label) in &self.empty {
+                if !self.filter.is_empty() && !fuzzy(label, &self.filter) {
+                    continue;
+                }
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                let p = ui.painter();
+                if resp.hovered() {
+                    p.rect_filled(rect, 6.0, mix(th.chrome(), th.fg, 0.04));
+                }
+                let name_r = p.text(rect.left_center() + vec2(22.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.5), th.muted());
+                p.text(pos2(name_r.right() + 6.0, rect.center().y), Align2::LEFT_CENTER, format!("on {server} · no tabs"), FontId::proportional(11.5), th.muted());
+                let new_terminal = |server: String, rsid: String| -> Box<dyn FnOnce(&mut RexApp)> {
+                    Box::new(move |a: &mut RexApp| {
+                        a.select_rex = Some(rsid.clone());
+                        let shell = serde_json::json!({"block": {"flavor": rex::TERMINAL_FLAVOR}});
+                        a.rex_request(&server, "session.new_window", serde_json::json!({"session_id": rsid, "layout": shell}), Req::Other);
+                    })
+                };
+                let resp = resp.on_hover_text("Click for a terminal in this session; right-click to close it");
+                if resp.clicked() {
+                    action = Some(new_terminal(server.clone(), rsid.clone()));
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("New Terminal").clicked() {
+                        action = Some(new_terminal(server.clone(), rsid.clone()));
+                    }
+                    if ui.button("Close Session").clicked() {
+                        let (server, rsid) = (server.clone(), rsid.clone());
+                        action = Some(Box::new(move |a: &mut RexApp| {
+                            a.rex_request(&server, "session.destroy", serde_json::json!({"session_id": rsid, "undoable": true}), Req::Other);
+                        }));
+                    }
+                });
             }
         });
         if let Some(f) = action {
@@ -4447,6 +4500,30 @@ mod live_stream_tests {
         assert!(app.retry.get(&host).is_some_and(|r| r.at.is_finite()), "tries again by itself");
         app.host_disconnect(&host);
         assert!(app.retry.is_empty() && !app.connecting.contains(&host), "stopped");
+    }
+
+    /// `REX_TEST_HOST=<ssh host> cargo test live_empty -- --ignored`
+    #[test]
+    #[ignore]
+    fn live_empty_sessions_get_terminals_and_close() {
+        let Ok(host) = std::env::var("REX_TEST_HOST") else { return };
+        let mut app = RexApp::new(&egui::Context::default(), Some(std::env::temp_dir().join("kinglet-unused.png")));
+        app.rex_connect(host.clone(), rex::Target::Ssh(host.clone()), false);
+        assert!(pump_until(&mut app, 60, |a| !a.servers.is_empty()), "connected");
+        // A session with no tab, as other clients can leave behind.
+        app.rex_request(&host, "session.create", serde_json::json!({"label": "kinglet-empty-test", "initial_windows": []}), Req::Other);
+        assert!(pump_until(&mut app, 60, |a| a.empty.iter().any(|e| e.2 == "kinglet-empty-test")), "listed though empty");
+        let sid = app.empty.iter().find(|e| e.2 == "kinglet-empty-test").unwrap().1.clone();
+        // Clicking it: a terminal there, and it becomes the current session.
+        app.select_rex = Some(sid.clone());
+        app.rex_request(&host, "session.new_window", serde_json::json!({"session_id": sid, "layout": {"block": {"flavor": rex::TERMINAL_FLAVOR}}}), Req::Other);
+        assert!(pump_until(&mut app, 60, |a| a.session().and_then(|s| s.rex.as_ref()).is_some_and(|r| r.session_id == sid)), "current, with a terminal");
+        assert!(!app.empty.iter().any(|e| e.1 == sid), "no longer listed as empty");
+        // Close Session from its menu: destroyed on the server.
+        let ctx = app.ctx.clone();
+        app.run(&ctx, "session.close");
+        assert!(pump_until(&mut app, 60, |a| !a.sessions.iter().any(|s| s.rex.as_ref().is_some_and(|r| r.session_id == sid))), "closed");
+        app.servers[0].ctl.close();
     }
 
     #[test]
