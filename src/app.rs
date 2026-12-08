@@ -762,6 +762,8 @@ pub struct RexApp {
     retry: HashMap<String, Retry>,
     /// Connections in flight that were disconnected meanwhile: dropped when they arrive.
     cancelled: std::collections::HashSet<String>,
+    /// Hosts reachable over SSH that run no Rex server: their sessions are plain SSH ones.
+    plain: std::collections::HashSet<String>,
     /// Images (Kitty graphics) on screen: (pane, image id, generation) → texture.
     textures: HashMap<(BlockId, u32, u64), egui::TextureHandle>,
     update: Update,
@@ -816,6 +818,7 @@ impl RexApp {
             connecting: Default::default(),
             retry: HashMap::new(),
             cancelled: Default::default(),
+            plain: Default::default(),
             textures: HashMap::new(),
             update: Update::None,
             update_ch: std::sync::mpsc::channel(),
@@ -1111,6 +1114,7 @@ impl RexApp {
             }
             if r.is_ok() {
                 self.retry.remove(&name);
+                self.plain.remove(&name);
             }
             match r {
                 // Already connected (a retry and a request crossed): use the connection there is.
@@ -1148,17 +1152,27 @@ impl RexApp {
                     self.retry.insert(name.clone(), Retry { target, attempt: attempt + 1, at, why: e.to_string() });
                 }
                 Err(e) if create => {
-                    // No Rex server there: a plain SSH session instead.
+                    // No Rex server there: a plain SSH session instead, and the host is
+                    // remembered for the Hosts list.
                     let ctx = self.ctx.clone();
                     self.notice(&ctx, format!("{name}: no Rex server ({e}); opened a plain SSH session"));
+                    self.retry.remove(&name);
+                    self.plain.insert(name.clone());
                     if let Some(h) = self.settings.hosts.iter().find(|h| h.name == name).cloned().or_else(|| match &target {
                         rex::Target::Ssh(a) => Some(Host { name: name.clone(), address: a.clone() }),
                         _ => None,
                     }) {
+                        if !self.settings.hosts.iter().any(|x| x.name == h.name) {
+                            self.settings.hosts.push(h.clone());
+                        }
                         self.new_session_on(h);
                     }
                 }
-                Err(_) => {} // a saved host without Rex: nothing to show
+                // A saved host without Rex: its plain sessions come back with the app's state.
+                Err(_) => {
+                    self.retry.remove(&name);
+                    self.plain.insert(name);
+                }
             }
         }
         while let Ok((server, sid, bid, r)) = self.conn_ch.1.try_recv() {
@@ -1396,7 +1410,8 @@ impl RexApp {
     /// Hosts the Hosts list shows: saved ones, connected servers, and ones that failed.
     fn host_names(&self) -> Vec<String> {
         let mut out: Vec<String> = self.servers.iter().map(|s| s.name.clone()).collect();
-        for n in self.settings.hosts.iter().map(|h| &h.name).chain(self.retry.keys()).chain(self.connecting.iter()) {
+        let session_hosts = self.sessions.iter().filter_map(|s| s.host.as_ref().map(|h| &h.name));
+        for n in self.settings.hosts.iter().map(|h| &h.name).chain(session_hosts).chain(self.retry.keys()).chain(self.connecting.iter()) {
             if !out.contains(n) {
                 out.push(n.clone());
             }
@@ -1406,7 +1421,17 @@ impl RexApp {
 
     /// Connect, or try again now: a dropped connection stops waiting, a failed one retries.
     fn host_retry(&mut self, name: &str) {
-        if let Some(sv) = self.servers.iter().find(|s| s.name == name) {
+        let plain_host = self.settings.hosts.iter().cloned().chain(self.sessions.iter().filter_map(|s| s.host.clone())).find(|h| h.name == name);
+        let panes = self.plain_panes(name);
+        if self.is_plain(name) && !panes.is_empty() {
+            // Its sessions' panes whose ssh ended reconnect in place, history kept.
+            let lost: Vec<BlockId> = panes.into_iter().filter(|b| self.terms.get(b).is_some_and(|t| t.exited)).collect();
+            for b in lost {
+                self.reconnect_pane(b);
+            }
+        } else if let (true, Some(h)) = (self.is_plain(name) && !self.retry.contains_key(name), plain_host) {
+            self.open_host(h); // no session there yet: tries Rex first, then a plain SSH session
+        } else if let Some(sv) = self.servers.iter().find(|s| s.name == name) {
             sv.ctl.retry_now();
         } else if let Some(r) = self.retry.remove(name) {
             self.retry.insert(name.to_string(), Retry { at: 0.0, ..r });
@@ -1414,6 +1439,29 @@ impl RexApp {
             self.cancelled.remove(name);
             self.rex_connect(h.name, rex::Target::Ssh(h.address), false);
         }
+    }
+
+    /// The panes of plain SSH sessions on a host.
+    fn plain_panes(&self, name: &str) -> Vec<BlockId> {
+        let mut out = Vec::new();
+        for s in self.sessions.iter().filter(|s| s.host.as_ref().is_some_and(|h| h.name == name)) {
+            for w in &s.windows {
+                w.leaves(&mut out);
+            }
+        }
+        out
+    }
+
+    /// Starts a pane's ssh again, keeping its screen and history (as Enter does).
+    fn reconnect_pane(&mut self, b: BlockId) {
+        if let Some(t) = self.terms.remove(&b) {
+            self.pending.insert(b, Pending { cwd: t.cwd(), label: t.label.clone(), snapshot: t.snapshot(), resume: None, typed: None });
+        }
+    }
+
+    /// Reached over plain SSH: no Rex server answered there, or its sessions are plain ones.
+    fn is_plain(&self, name: &str) -> bool {
+        !self.servers.iter().any(|s| s.name == name) && (self.plain.contains(name) || self.sessions.iter().any(|s| s.host.as_ref().is_some_and(|h| h.name == name)))
     }
 
     /// Stops using a host: its connection closes and nothing retries. Its sessions keep running there.
@@ -2573,8 +2621,7 @@ impl RexApp {
                     }
                     if k == Key::Enter && !modifiers.any() {
                         if let Some(f) = self.focused().filter(|f| self.terms.get(f).is_some_and(|t| t.remote && t.exited)) {
-                            let t = self.terms.remove(&f).unwrap();
-                            self.pending.insert(f, Pending { cwd: t.cwd(), label: t.label.clone(), snapshot: t.snapshot(), resume: None, typed: None });
+                            self.reconnect_pane(f);
                             continue;
                         }
                     }
@@ -2670,6 +2717,32 @@ impl RexApp {
         }
     }
 
+    /// A host's connection: what to say, its colour, and whether ↻ and ✕ apply.
+    fn host_state(&self, name: &str, time: f64, th: &Theme) -> (String, Color32, bool, bool) {
+        if let Some(sv) = self.servers.iter().find(|s| s.name == name) {
+            if sv.down { ("reconnecting…".to_string(), th.ansi[3], true, true) } else { ("connected".to_string(), th.ansi[2], false, true) }
+        } else if self.connecting.contains(name) {
+            ("connecting…".to_string(), th.ansi[3], false, true)
+        } else if let Some(r) = self.retry.get(name) {
+            let state = if r.at.is_finite() { format!("retrying in {}s", (r.at - time).max(0.0).ceil()) } else { "can't connect".to_string() };
+            (state, th.ansi[1], true, r.at.is_finite())
+        } else if self.is_plain(name) {
+            // Plain SSH: what its panes' ssh processes say (ssh notices a dead network within a minute).
+            let panes = self.plain_panes(name);
+            let lost = panes.iter().filter(|b| self.terms.get(b).is_some_and(|t| t.exited)).count();
+            let live = panes.iter().filter(|b| self.terms.get(b).is_some_and(|t| !t.exited)).count();
+            if lost > 0 {
+                ("connection lost".to_string(), th.ansi[1], true, false)
+            } else if live > 0 {
+                ("connected · SSH".to_string(), th.ansi[2], false, false)
+            } else {
+                ("SSH only · no sessions".to_string(), th.muted(), true, false)
+            }
+        } else {
+            ("not connected".to_string(), th.muted(), true, false)
+        }
+    }
+
     /// Every host with its connection state, and buttons to retry, disconnect or forget it.
     fn hosts_list(&mut self, ui: &mut egui::Ui, th: &Theme, time: f64) {
         let names = self.host_names();
@@ -2684,16 +2757,7 @@ impl RexApp {
         let mut todo: Option<(&str, String)> = None;
         for name in names {
             let server = self.servers.iter().find(|s| s.name == name);
-            let (state, color, can_retry, can_close) = if let Some(sv) = server {
-                if sv.down { ("reconnecting…".to_string(), th.ansi[3], true, true) } else { ("connected".to_string(), th.ansi[2], false, true) }
-            } else if self.connecting.contains(&name) {
-                ("connecting…".to_string(), th.ansi[3], false, true)
-            } else if let Some(r) = self.retry.get(&name) {
-                let state = if r.at.is_finite() { format!("retrying in {}s", (r.at - time).max(0.0).ceil()) } else { "can't connect".to_string() };
-                (state, th.ansi[1], true, r.at.is_finite())
-            } else {
-                ("not connected".to_string(), th.muted(), true, false)
-            };
+            let (state, color, can_retry, can_close) = self.host_state(&name, time, th);
             let why = self.retry.get(&name).map(|r| r.why.clone());
             // Buttons first, from the right, so a long state cuts off instead of widening the sidebar.
             ui.horizontal(|ui| {
@@ -2701,7 +2765,19 @@ impl RexApp {
                     if can_close && ui.add(egui::Button::new("✕").frame(false)).on_hover_text("Disconnect (its sessions keep running there)").clicked() {
                         todo = Some(("close", name.clone()));
                     }
-                    if can_retry && ui.add(egui::Button::new("↻").frame(false)).on_hover_text(if server.is_some() || self.retry.contains_key(&name) { "Retry now" } else { "Connect" }).clicked() {
+                    // A plain host with no session yet gets a new one (+); otherwise ↻ reconnects.
+                    let plain = self.is_plain(&name) && !self.retry.contains_key(&name);
+                    let new = plain && self.plain_panes(&name).is_empty();
+                    let (icon, tip) = if new {
+                        ("+", "New SSH session (no Rex server there)")
+                    } else if plain {
+                        ("↻", "Reconnect the panes that lost their connection")
+                    } else if server.is_some() || self.retry.contains_key(&name) {
+                        ("↻", "Retry now")
+                    } else {
+                        ("↻", "Connect")
+                    };
+                    if can_retry && ui.add(egui::Button::new(icon).frame(false)).on_hover_text(tip).clicked() {
                         todo = Some(("retry", name.clone()));
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -2791,15 +2867,25 @@ impl RexApp {
                 }
                 chevron(p, rect.left_center() + vec2(10.0, 0.0), !s.collapsed, th.muted());
                 let name_r = p.text(rect.left_center() + vec2(22.0, 0.0), Align2::LEFT_CENTER, &s.name, FontId::proportional(13.5), th.fg);
-                if let Some(r) = &s.rex {
-                    let down = self.servers.iter().any(|x| x.name == r.server && x.down);
-                    let txt = if down { format!("on {} · reconnecting…", r.server) } else { format!("on {}", r.server) };
-                    p.text(pos2(name_r.right() + 6.0, rect.center().y), Align2::LEFT_CENTER, txt, FontId::proportional(11.5), if down { th.ansi[3] } else { th.muted() });
-                }
-                if let Some(h) = &s.host {
-                    if h.name != s.name {
-                        p.text(pos2(name_r.right() + 6.0, rect.center().y), Align2::LEFT_CENTER, format!("on {}", h.name), FontId::proportional(11.5), th.muted());
+                // The host's connection, as in the Hosts list; a plain SSH pane whose ssh ended lost it.
+                if let Some(host) = s.rex.as_ref().map(|r| r.server.clone()).or(s.host.as_ref().map(|h| h.name.clone())) {
+                    let (mut state, mut color, ..) = self.host_state(&host, time, &th);
+                    let lost = s.host.is_some() && s.windows.iter().any(|w| {
+                        let mut l = Vec::new();
+                        w.leaves(&mut l);
+                        l.iter().any(|b| self.terms.get(b).is_some_and(|t| t.remote && t.exited))
+                    });
+                    if lost {
+                        (state, color) = ("connection lost".to_string(), th.ansi[1]);
                     }
+                    let fine = matches!(state.as_str(), "connected" | "connected · SSH");
+                    let on = if host == s.name { String::new() } else { format!("on {host}") };
+                    let txt = match (on.is_empty(), fine) {
+                        (_, true) => on,
+                        (true, false) => state,
+                        (false, false) => format!("{on} · {state}"),
+                    };
+                    p.text(pos2(name_r.right() + 6.0, rect.center().y), Align2::LEFT_CENTER, txt, FontId::proportional(11.5), if fine { th.muted() } else { color });
                 }
                 // Sessions with finished or blocked work show an indicator.
                 let needs: Option<Record> = titles.iter().filter_map(|t| t.2.clone()).filter(|r| matches!(r.state, State::Blocked | State::Done | State::Error)).max_by_key(|r| r.state.priority());
@@ -4300,6 +4386,41 @@ mod live_stream_tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         false
+    }
+
+    #[test]
+    fn hosts_without_rex_are_listed() {
+        let mut app = RexApp::new(&egui::Context::default(), Some(std::env::temp_dir().join("kinglet-unused.png")));
+        // Reached over SSH, but no Rex server answered: a plain session, and the host is kept.
+        let _ = app.ctl_ch.0.send(("pi".into(), rex::Target::Ssh("pi.lan".into()), true, Err(std::io::Error::other("no Rex server answered"))));
+        app.pump_rex();
+        assert!(app.sessions.iter().any(|s| s.host.as_ref().is_some_and(|h| h.name == "pi")), "plain session opened");
+        assert!(app.settings.hosts.iter().any(|h| h.name == "pi" && h.address == "pi.lan"), "saved");
+        assert!(app.host_names().contains(&"pi".to_string()), "listed");
+        assert!(app.is_plain("pi"));
+        let th = app.theme().clone();
+        // Its pane's ssh ends (as when the network drops): the host says so, and ↻ reconnects
+        // that pane in place instead of opening another session.
+        let pane = app.plain_panes("pi")[0];
+        app.pending.remove(&pane);
+        let mut t = Term::spawn(Spawn { id: pane, cwd: "/", rows: 5, cols: 20, command: Some("exit 255"), ssh: None, hold: false, snapshot: None, resume: None, theme: &th, ctx: egui::Context::default() }).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !t.exited && std::time::Instant::now() < end {
+            t.pump(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        app.terms.insert(pane, t);
+        assert_eq!(app.host_state("pi", 0.0, &th).0, "connection lost");
+        let n = app.sessions.len();
+        app.host_retry("pi");
+        assert_eq!(app.sessions.len(), n, "no new session");
+        assert!(!app.terms.contains_key(&pane) && app.pending.contains_key(&pane), "the pane starts again");
+        // At the next start, the saved host is found to be plain again, without a session.
+        app.plain.clear();
+        let _ = app.ctl_ch.0.send(("pi".into(), rex::Target::Ssh("pi.lan".into()), false, Err(std::io::Error::other("no Rex server answered"))));
+        let n = app.sessions.len();
+        app.pump_rex();
+        assert!(app.is_plain("pi") && app.sessions.len() == n);
     }
 
     #[test]
