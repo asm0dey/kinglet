@@ -128,21 +128,23 @@ impl Node {
     }
 
     /// Grows or shrinks `target` toward `dir` by `amount` (fraction of the enclosing split).
-    pub fn resize(&mut self, target: BlockId, dir: Dir, amount: f32) -> bool {
+    /// Returns the path to the split it changed (as `set_ratio` takes it).
+    pub fn resize(&mut self, target: BlockId, dir: Dir, amount: f32) -> Option<Vec<bool>> {
         // Find the deepest split along dir's axis that contains target.
-        fn go(n: &mut Node, target: BlockId, dir: Dir, amount: f32) -> bool {
+        fn go(n: &mut Node, target: BlockId, dir: Dir, amount: f32, path: &mut Vec<bool>) -> bool {
             let Node::Split { horizontal, ratio, a, b } = n else { return false };
-            if a.contains(target) {
-                if go(a, target, dir, amount) {
-                    return true;
-                }
+            let in_b = if a.contains(target) {
+                false
             } else if b.contains(target) {
-                if go(b, target, dir, amount) {
-                    return true;
-                }
+                true
             } else {
                 return false;
+            };
+            path.push(in_b);
+            if go(if in_b { b } else { a }, target, dir, amount, path) {
+                return true;
             }
+            path.pop();
             if *horizontal == dir.horizontal() {
                 let delta = if matches!(dir, Dir::Right | Dir::Down) { amount } else { -amount };
                 *ratio = (*ratio + delta).clamp(0.1, 0.9);
@@ -150,7 +152,23 @@ impl Node {
             }
             false
         }
-        go(self, target, dir, amount)
+        let mut path = Vec::new();
+        go(self, target, dir, amount, &mut path).then_some(path)
+    }
+
+    /// The split at `path`: whether it's side by side, the blocks on each side of its border
+    /// (last of the first part, first of the second) and its ratio.
+    pub fn split_at(&self, path: &[bool]) -> Option<(bool, BlockId, BlockId, f32)> {
+        match (self, path.split_first()) {
+            (Node::Split { horizontal, ratio, a, b }, None) => {
+                let (mut la, mut lb) = (Vec::new(), Vec::new());
+                a.leaves(&mut la);
+                b.leaves(&mut lb);
+                Some((*horizontal, *la.last()?, *lb.first()?, *ratio))
+            }
+            (Node::Split { a, b, .. }, Some((first, rest))) => if *first { b.split_at(rest) } else { a.split_at(rest) },
+            _ => None,
+        }
     }
 
     /// Lays out every leaf inside `r` with a gap between siblings.
@@ -255,5 +273,23 @@ mod tests {
         assert_eq!(v, vec![1, 3]);
         n.balance();
         assert!(!Node::Leaf(1).remove(1));
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn resize_reports_the_split_it_changed() {
+        // 1 | (2 over 3)
+        let mut n = Node::Split { horizontal: true, ratio: 0.5, a: Box::new(Node::Leaf(1)), b: Box::new(Node::Split { horizontal: false, ratio: 0.5, a: Box::new(Node::Leaf(2)), b: Box::new(Node::Leaf(3)) }) };
+        let p = n.resize(3, Dir::Up, 0.1).unwrap();
+        assert_eq!(p, vec![true]);
+        let (h, before, after, r) = n.split_at(&p).unwrap();
+        assert!(!h && before == 2 && after == 3 && (r - 0.4).abs() < 1e-6);
+        let p = n.resize(2, Dir::Left, 0.1).unwrap();
+        assert!(p.is_empty());
+        assert_eq!(n.split_at(&p).map(|x| (x.0, x.1, x.2)), Some((true, 1, 2)));
     }
 }
