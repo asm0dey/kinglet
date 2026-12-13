@@ -32,7 +32,9 @@ close the window.
 **A good terminal**
 - libghostty, Ghostty's terminal core: Kitty keyboard protocol, mouse reporting, bracketed
   paste, scrollback, search, Ghostty's shell integration for bash, zsh and fish.
-- Double click selects a word, triple click a line; the system font picker includes Nerd Fonts.
+- Selection works like Ghostty's: double click for words, triple click for lines (drag to extend
+  either), Shift+click to extend, Ctrl+Alt+drag for a rectangle; middle click pastes the
+  selection. Wrapped lines copy as one line. The system font picker includes Nerd Fonts.
 - Programs that use the mouse (htop, vim, Claude Code) get clicks and drags; Shift+drag still
   selects. Ctrl+click opens links in your browser.
 - Programs can copy to your clipboard (OSC 52), over SSH and Rex too; `rex open` on a server
@@ -56,12 +58,12 @@ close the window.
 
 ## Install
 
-Download `kinglet-0.2.0-linux-x86_64.tar.gz` from the
+Download `kinglet-0.3.0-linux-x86_64.tar.gz` from the
 [releases page](../../releases), then:
 
 ```sh
-tar xzf kinglet-0.2.0-linux-x86_64.tar.gz
-cd kinglet-0.2.0
+tar xzf kinglet-0.3.0-linux-x86_64.tar.gz
+cd kinglet-0.3.0
 ./install-linux.sh
 ```
 
