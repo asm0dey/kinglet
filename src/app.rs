@@ -824,7 +824,11 @@ impl RexApp {
             update_ch: std::sync::mpsc::channel(),
             update_checked: None,
         };
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        // Ctrl+Q belongs to the terminal's programs (editors close with it); egui would quit.
+        ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+            o.quit_shortcuts.clear();
+        });
         match screenshot {
             Some(path) => {
                 app.demo();
@@ -4386,6 +4390,13 @@ mod live_stream_tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         false
+    }
+
+    #[test]
+    fn ctrl_q_does_not_quit() {
+        let ctx = egui::Context::default();
+        let _app = RexApp::new(&ctx, Some(std::env::temp_dir().join("kinglet-unused.png")));
+        assert!(ctx.options(|o| o.quit_shortcuts.is_empty()), "Ctrl+Q goes to the terminal");
     }
 
     #[test]
