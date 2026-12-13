@@ -1146,11 +1146,15 @@ impl Term {
                             fg = bg.unwrap_or(dbg);
                             bg = Some(f);
                         }
-                        if c.is_selected().unwrap_or(false) {
-                            bg = Some(colors.as_ref().map(|_| self_sel()).unwrap_or(fg));
-                        }
                         if st.faint {
                             fg = RgbColor { r: ((fg.r as u16 + dbg.r as u16) / 2) as u8, g: ((fg.g as u16 + dbg.g as u16) / 2) as u8, b: ((fg.b as u16 + dbg.b as u16) / 2) as u8 };
+                        }
+                        // Selected cells take the theme's selection colours, text included, as in
+                        // Ghostty: whatever colour the text had, it stays readable.
+                        if c.is_selected().unwrap_or(false) {
+                            let (sb, sf) = self_sel();
+                            bg = Some(sb);
+                            fg = sf;
                         }
                         if st.invisible {
                             text.clear();
@@ -1250,7 +1254,8 @@ struct Drag {
 }
 
 thread_local! {
-    static SEL: std::cell::Cell<RgbColor> = const { std::cell::Cell::new(RgbColor { r: 60, g: 80, b: 110 }) };
+    /// Selection background and text colours of the current theme.
+    static SEL: std::cell::Cell<(RgbColor, RgbColor)> = const { std::cell::Cell::new((RgbColor { r: 60, g: 80, b: 110 }, RgbColor { r: 240, g: 240, b: 240 })) };
 }
 /// Turns on what image programs use: PNG data (decoded with the png crate) and the temporary
 /// file and shared memory media that `kitten icat` prefers. Reading arbitrary files stays off.
@@ -1317,7 +1322,7 @@ fn human(secs: f64) -> String {
     if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m {}s", s / 60, s % 60) } else { format!("{}h {}m", s / 3600, s % 3600 / 60) }
 }
 
-fn self_sel() -> RgbColor {
+fn self_sel() -> (RgbColor, RgbColor) {
     SEL.with(|c| c.get())
 }
 
@@ -1330,7 +1335,7 @@ fn apply_theme(vt: &mut Terminal, theme: &Theme) {
     let _ = vt.set_default_fg_color(Some(rgb(theme.fg)));
     let _ = vt.set_default_bg_color(Some(rgb(theme.bg)));
     let _ = vt.set_default_cursor_color(Some(rgb(theme.cursor)));
-    SEL.with(|c| c.set(rgb(theme.sel_bg)));
+    SEL.with(|c| c.set((rgb(theme.sel_bg), rgb(theme.sel_fg))));
 }
 
 impl Drop for Term {
@@ -1694,6 +1699,23 @@ mod activity_and_image_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(t.clipboard.as_deref(), Some("hello kinglet"));
+    }
+
+    #[test]
+    fn selected_text_takes_the_selection_colours() {
+        let theme = crate::theme::all().remove(0);
+        let mut t = Term::spawn(Spawn { id: 1, cwd: "/", rows: 5, cols: 20, command: Some("sleep 2"), ssh: None, hold: false, snapshot: None, resume: None, theme: &theme, ctx: egui::Context::default() }).unwrap();
+        // Text in a colour close to the selection background (blue).
+        t.vt.vt_write(b"\x1b[34mblue text\x1b[0m plain");
+        t.select_begin(0, 0, 0.2, 1, false);
+        t.drag_to(14, 0, 0.9, false);
+        let f = t.frame(|_| false);
+        let c32 = |c: RgbColor| egui::Color32::from_rgb(c.r, c.g, c.b);
+        for cell in &f.rows[0][..15] {
+            assert_eq!(c32(cell.fg), theme.sel_fg, "selected text uses the selection text colour");
+            assert_eq!(cell.bg.map(c32), Some(theme.sel_bg));
+        }
+        assert_ne!(f.rows[0][16].bg.map(c32), Some(theme.sel_bg), "unselected cells keep theirs");
     }
 
     #[test]
