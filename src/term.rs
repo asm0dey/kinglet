@@ -12,7 +12,8 @@ use ghostty_vt::key::{self, Mods};
 use ghostty_vt::mouse;
 use ghostty_vt::render::{CellIterator, RowIterator};
 use ghostty_vt::style::{Palette, RgbColor};
-use ghostty_vt::terminal::{Mode, Point, PointCoordinate, ScrollViewport};
+use ghostty_vt::selection::Order;
+use ghostty_vt::terminal::{Mode, Point, PointCoordinate, PointSpace, ScrollViewport};
 use ghostty_vt::{RenderState, Terminal, TerminalOptions};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::HashMap;
@@ -221,6 +222,8 @@ pub struct Term {
     pub watched: bool,
     /// Text the program put on the clipboard (OSC 52), for the app to copy locally.
     pub clipboard: Option<String>,
+    /// A selection being made with the mouse.
+    drag: Option<Drag>,
 }
 
 pub struct RexIo {
@@ -448,6 +451,7 @@ impl Term {
             last_output: 0.0,
             watched: false,
             clipboard: None,
+            drag: None,
         })
     }
 
@@ -505,6 +509,7 @@ impl Term {
             last_output: 0.0,
             watched: false,
             clipboard: None,
+            drag: None,
             rex: Some(RexIo { ctl, session, block, conn, snap: Some(Vec::new()), apc: crate::rex::ApcScanner::default() }),
         })
     }
@@ -910,6 +915,104 @@ impl Term {
         }
     }
 
+    /// Starts a mouse selection at viewport cell (x, y), `frac` of the way across it, the way
+    /// Ghostty does: one click anchors a cell (nothing is selected until the pointer crosses 60%
+    /// of a cell), two select the word and three the line, and dragging then grows the
+    /// selection by that unit. `extend` (Shift) grows the current selection to the click.
+    pub fn select_begin(&mut self, x: u16, y: u32, frac: f32, clicks: u32, extend: bool) {
+        let here = Point::Viewport(PointCoordinate { x, y });
+        if extend && clicks == 1 {
+            // From the start of the current selection, which stays put.
+            let start = self.vt.selection().ok().flatten().and_then(|sel| sel.to_ordered(&self.vt, Order::Forward).ok()).and_then(|sel| self.vt.point_from_grid_ref(&sel.start(), PointSpace::Screen).ok().flatten());
+            if let Some(anchor) = start.and_then(|p| self.vt.track_grid_ref(Point::Screen(p)).ok()) {
+                self.drag = Some(Drag { anchor, frac: 0.0, by: SelectBy::Cell });
+                self.drag_to(x, y, frac, false);
+                return;
+            }
+        }
+        let Ok(anchor) = self.vt.track_grid_ref(here) else { return };
+        let by = match clicks {
+            1 => SelectBy::Cell,
+            2 => SelectBy::Word,
+            _ => SelectBy::Line,
+        };
+        match by {
+            SelectBy::Cell => {
+                let _ = self.vt.set_selection(None);
+            }
+            _ => {
+                self.select_at(x, y, by == SelectBy::Line);
+            }
+        }
+        self.drag = Some(Drag { anchor, frac, by });
+    }
+
+    /// Moves the end of a mouse selection to viewport cell (x, y); `rect` (Alt) selects a
+    /// rectangle.
+    pub fn drag_to(&mut self, x: u16, y: u32, frac: f32, rect: bool) {
+        use ghostty_vt::selection::{SelectLineOptions, SelectWordBetweenOptions, Selection};
+        let Some(d) = &self.drag else { return };
+        let Ok(Some(ar)) = d.anchor.snapshot(&self.vt) else { return };
+        let Ok(cr) = self.vt.grid_ref(Point::Viewport(PointCoordinate { x, y })) else { return };
+        let (Ok(Some(a)), Ok(Some(c))) = (d.anchor.point(PointSpace::Screen), self.vt.point_from_grid_ref(&cr, PointSpace::Screen)) else { return };
+        let cols = u64::from(self.size.1.max(1));
+        let (ia, ic) = (u64::from(a.y) * cols + u64::from(a.x), u64::from(c.y) * cols + u64::from(c.x));
+        let sel = match d.by {
+            SelectBy::Cell if rect => Some(Selection::new(ar, cr, true)),
+            SelectBy::Cell => {
+                // Ghostty's rule: the anchor cell counts once the drag starts on its near side
+                // of 60%, the pointer's cell once the pointer is past 60% of it.
+                const EDGE: f32 = 0.6;
+                let range = if ic == ia {
+                    ((d.frac < EDGE) != (frac < EDGE)).then_some((ia, ia))
+                } else if ic > ia {
+                    let s = if d.frac < EDGE { ia } else { ia + 1 };
+                    (if frac >= EDGE { Some(ic) } else { ic.checked_sub(1) }).filter(|e| *e >= s).map(|e| (s, e))
+                } else {
+                    let e = if d.frac >= EDGE { Some(ia) } else { ia.checked_sub(1) };
+                    let s = if frac < EDGE { ic } else { ic + 1 };
+                    e.filter(|e| *e >= s).map(|e| (s, e))
+                };
+                let Some((s, e)) = range else {
+                    let _ = self.vt.set_selection(None);
+                    return;
+                };
+                let at = |i: u64| self.vt.grid_ref(Point::Screen(PointCoordinate { x: (i % cols) as u16, y: (i / cols) as u32 })).ok();
+                at(s).zip(at(e)).map(|(s, e)| Selection::new(s, e, false))
+            }
+            SelectBy::Word => {
+                // The words nearest each end, looking toward the other end (as Ghostty does).
+                let near_a = self.vt.select_word_between(SelectWordBetweenOptions::new(ar, cr)).ok().flatten();
+                // Grid refs are used up by each call: fresh ones for the reverse search.
+                let (Ok(Some(ar2)), Ok(cr2)) = (d.anchor.snapshot(&self.vt), self.vt.grid_ref(Point::Viewport(PointCoordinate { x, y }))) else { return };
+                let near_c = self.vt.select_word_between(SelectWordBetweenOptions::new(cr2, ar2)).ok().flatten();
+                match (near_a, near_c) {
+                    (Some(wa), Some(wc)) => Some(if ic < ia { Selection::new(wc.start(), wa.end(), false) } else { Selection::new(wa.start(), wc.end(), false) }),
+                    (Some(w), None) | (None, Some(w)) => Some(w),
+                    (None, None) => None,
+                }
+            }
+            SelectBy::Line => {
+                let la = self.vt.select_line(SelectLineOptions::new(ar)).ok().flatten();
+                let lc = self.vt.select_line(SelectLineOptions::new(cr)).ok().flatten();
+                la.zip(lc).map(|(la, lc)| if ic < ia { Selection::new(lc.start(), la.end(), false) } else { Selection::new(la.start(), lc.end(), false) })
+            }
+        };
+        if let Some(sel) = sel {
+            let _ = self.vt.set_selection(Some(&sel));
+        }
+    }
+
+    /// Ends a mouse selection; the text selected, if any.
+    pub fn select_end(&mut self) -> Option<String> {
+        self.drag.take().and_then(|_| self.selected_text())
+    }
+
+    /// Scrolls the history `lines` up (> 0) or down, as dragging a selection past the edge does.
+    pub fn scroll_view(&mut self, lines: isize) {
+        self.vt.scroll_viewport(ScrollViewport::Delta(-lines));
+    }
+
     /// Selects the word (double click) or line (triple click) at viewport cell (x, y), the way
     /// Ghostty does. Returns the selected text, for copy-on-select.
     pub fn select_at(&mut self, x: u16, y: u32, line: bool) -> Option<String> {
@@ -958,7 +1061,7 @@ impl Term {
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        let opts = ghostty_vt::selection::FormatOptions::new().with_trim(true);
+        let opts = ghostty_vt::selection::FormatOptions::new().with_trim(true).with_unwrap(true);
         let bytes = self.vt.format_selection_alloc(opts).ok()??;
         let s = String::from_utf8_lossy(&bytes).into_owned();
         (!s.is_empty()).then_some(s)
@@ -1129,6 +1232,21 @@ impl Term {
             self.resume = None;
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SelectBy {
+    Cell,
+    Word,
+    Line,
+}
+
+struct Drag {
+    /// Where the selection started; follows the text as it scrolls.
+    anchor: ghostty_vt::screen::TrackedGridRef,
+    /// How far across the anchor cell the click was (0..1).
+    frac: f32,
+    by: SelectBy,
 }
 
 thread_local! {
@@ -1576,6 +1694,56 @@ mod activity_and_image_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(t.clipboard.as_deref(), Some("hello kinglet"));
+    }
+
+    #[test]
+    fn wrapped_lines_copy_as_one() {
+        let theme = crate::theme::all().remove(0);
+        let mut t = Term::spawn(Spawn { id: 1, cwd: "/", rows: 5, cols: 10, command: Some("sleep 2"), ssh: None, hold: false, snapshot: None, resume: None, theme: &theme, ctx: egui::Context::default() }).unwrap();
+        let mut vt = Terminal::new(TerminalOptions { cols: 10, rows: 5, max_scrollback: 1000 }).unwrap();
+        // 25 characters on a 10-column screen: one line, shown on three rows.
+        vt.vt_write(b"abcdefghijklmnopqrstuvwxy\r\nnext");
+        t.vt = vt;
+        t.size = (5, 10);
+        t.select_begin(3, 1, 0.5, 3, false);
+        assert_eq!(t.select_end().as_deref(), Some("abcdefghijklmnopqrstuvwxy"), "triple click: the whole line, as one");
+        t.select_begin(2, 0, 0.2, 1, false);
+        t.drag_to(4, 2, 0.7, false);
+        assert_eq!(t.select_end().as_deref(), Some("cdefghijklmnopqrstuvwxy"), "a drag across the wrap: no line break");
+        t.select_begin(3, 1, 0.5, 3, false);
+        t.drag_to(1, 3, 0.5, false);
+        assert_eq!(t.select_end().as_deref(), Some("abcdefghijklmnopqrstuvwxy\nnext"), "real line breaks stay");
+    }
+
+    #[test]
+    fn selection_works_like_ghostty() {
+        let theme = crate::theme::all().remove(0);
+        let mut t = Term::spawn(Spawn { id: 1, cwd: "/", rows: 5, cols: 40, command: Some("sleep 2"), ssh: None, hold: false, snapshot: None, resume: None, theme: &theme, ctx: egui::Context::default() }).unwrap();
+        let mut vt = Terminal::new(TerminalOptions { cols: 40, rows: 5, max_scrollback: 1000 }).unwrap();
+        vt.vt_write(b"hello world foo\r\nsecond line here");
+        t.vt = vt;
+        t.size = (5, 40);
+        let mut pick = |from: (u16, u32, f32, u32, bool), to: (u16, u32, f32, bool)| {
+            t.select_begin(from.0, from.1, from.2, from.3, from.4);
+            t.drag_to(to.0, to.1, to.2, to.3);
+            t.select_end()
+        };
+        // Cells: the anchor counts when the drag starts before 60% of it, the end past 60%.
+        assert_eq!(pick((1, 0, 0.2, 1, false), (3, 0, 0.7, false)).as_deref(), Some("ell"));
+        assert_eq!(pick((1, 0, 0.8, 1, false), (3, 0, 0.3, false)).as_deref(), Some("l"));
+        assert_eq!(pick((1, 0, 0.2, 1, false), (1, 0, 0.4, false)), None, "not across the threshold yet");
+        assert_eq!(pick((1, 0, 0.2, 1, false), (1, 0, 0.7, false)).as_deref(), Some("e"));
+        assert_eq!(pick((4, 0, 0.2, 1, false), (1, 0, 0.7, false)).as_deref(), Some("ll"), "backwards");
+        // Double click, then drag: whole words.
+        assert_eq!(pick((1, 0, 0.5, 2, false), (13, 0, 0.5, false)).as_deref(), Some("hello world foo"));
+        assert_eq!(pick((13, 0, 0.5, 2, false), (7, 0, 0.5, false)).as_deref(), Some("world foo"), "backwards by words");
+        // Triple click, then drag: whole lines.
+        assert_eq!(pick((5, 1, 0.5, 3, false), (2, 0, 0.5, false)).as_deref(), Some("hello world foo\nsecond line here"));
+        // Alt: a rectangle.
+        assert_eq!(pick((0, 0, 0.5, 1, false), (2, 1, 0.5, true)).as_deref(), Some("hel\nsec"));
+        // Shift+click grows the current selection.
+        pick((0, 0, 0.2, 1, false), (4, 0, 0.7, false));
+        assert_eq!(pick((10, 0, 0.7, 1, true), (10, 0, 0.7, false)).as_deref(), Some("hello world"));
     }
 
     #[test]

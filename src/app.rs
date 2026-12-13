@@ -262,6 +262,8 @@ const FONT_STEP_KEYS: f32 = 1.0; // estimated: Ghostty's increase_font_size:1
 const SAVE_EVERY_S: f64 = 30.0; // estimated
 const RESUME_CHECK_S: f64 = 2.0; // estimated
 const UPDATE_EVERY_S: f64 = 24.0 * 3600.0;
+const CLICK_REPEAT_S: f64 = 0.5; // the usual double-click time; Ghostty asks the system
+const EDGE_SCROLL_S: f64 = 0.05; // a selection dragged past the edge scrolls a line this often
 
 /// The font size the original keeps: clamped to 8…64, 12 when not a number (0x100a4598e).
 fn clamp_font(f: f32) -> f32 {
@@ -734,7 +736,12 @@ pub struct RexApp {
     shot: Option<Shot>,
     rects: Vec<(BlockId, layout::Rect)>,
     cell: Vec2,
-    drag_anchor: Option<(BlockId, (u16, u32))>,
+    /// The pane a mouse selection is being made in.
+    selecting: Option<BlockId>,
+    /// The last left click (pane, cell, time, count), to count double and triple clicks.
+    last_click: Option<(BlockId, (u16, u32), f64, u32)>,
+    /// When a selection dragged past the edge last scrolled.
+    edge_scrolled: f64,
     /// The pane and button of a press reported to a program, and the last cell motion was reported for.
     mouse_down: Option<(BlockId, ghostty_vt::mouse::Button)>,
     mouse_cell: Option<(BlockId, (u16, u32))>,
@@ -799,7 +806,9 @@ impl RexApp {
             shot: None,
             rects: Vec::new(),
             cell: vec2(8.0, 16.0),
-            drag_anchor: None,
+            selecting: None,
+            last_click: None,
+            edge_scrolled: 0.0,
             mouse_down: None,
             mouse_cell: None,
             scroll_acc: 0.0,
@@ -3530,38 +3539,59 @@ impl RexApp {
                     }
                 }
             }
-            if resp.drag_started() && !grabbed {
-                if let Some(pp) = resp.interact_pointer_pos() {
-                    self.drag_anchor = Some((id, cell_at(pp)));
-                }
-            }
-            if resp.dragged() && !grabbed {
-                if let (Some((aid, a)), Some(pp)) = (self.drag_anchor, resp.interact_pointer_pos()) {
-                    if aid == id {
-                        t.select(Some(a), cell_at(pp));
+            // Selecting, as in Ghostty: press to anchor (two clicks for words, three for lines),
+            // drag to grow it, Shift+click to extend it, Ctrl+Alt+drag for a rectangle. Dragging past
+            // the top or bottom scrolls. The selection goes to the primary selection (middle
+            // click pastes it) and, with Copy on Selection, to the clipboard.
+            let frac_at = |pp: Pos2| ((pp.x - inner.left()) / cw).rem_euclid(1.0);
+            let now = ui.input(|i| i.time);
+            if !grabbed && link.is_none() {
+                for e in ui.input(|i| i.events.clone()) {
+                    if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers } = e {
+                        if !resp.hovered() || !rect.contains(pos) {
+                            continue;
+                        }
+                        let cell = cell_at(pos);
+                        let clicks = match self.last_click {
+                            Some((b, c, at, n)) if b == id && c == cell && now - at < CLICK_REPEAT_S => n % 3 + 1,
+                            _ => 1,
+                        };
+                        self.last_click = Some((id, cell, now, clicks));
+                        // Over a program that has the mouse, Shift is what lets the selection start.
+                        let extend = modifiers.shift && !t.mouse_tracking();
+                        t.select_begin(cell.0, cell.1, frac_at(pos), clicks, extend);
+                        self.selecting = Some(id);
                     }
                 }
             }
-            if resp.drag_stopped() && self.settings.copy_on_select {
-                if let Some(text) = t.selected_text() {
-                    copy_text(text);
-                }
-            }
-            if resp.clicked() && !grabbed && link.is_none() {
-                t.select(None, (0, 0));
-            }
-            // Double click selects a word, triple click a line.
-            if (resp.double_clicked() || resp.triple_clicked()) && !grabbed {
-                if let Some(pp) = resp.interact_pointer_pos() {
+            if self.selecting == Some(id) {
+                // Ctrl+Alt makes a rectangle, as in Ghostty on Linux (window managers often take Alt+drag).
+                let (down, pos, rect_sel) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos(), i.modifiers.ctrl && i.modifiers.alt));
+                if let Some(pp) = pos {
+                    let edge = if pp.y < inner.top() { 1 } else if pp.y > inner.bottom() { -1 } else { 0 };
+                    if down && edge != 0 && now - self.edge_scrolled > EDGE_SCROLL_S {
+                        self.edge_scrolled = now;
+                        t.scroll_view(edge);
+                    }
+                    if edge != 0 && down {
+                        ctx.request_repaint_after(std::time::Duration::from_secs_f64(EDGE_SCROLL_S));
+                    }
                     let (x, y) = cell_at(pp);
-                    let text = t.select_at(x, y, resp.triple_clicked());
-                    if let (Some(text), true) = (text, self.settings.copy_on_select) {
-                        copy_text(text);
+                    let frac = if pp.x < inner.left() { 0.0 } else if pp.x > inner.right() { 1.0 } else { frac_at(pp) };
+                    t.drag_to(x, y, frac, rect_sel);
+                }
+                if !down {
+                    self.selecting = None;
+                    if let Some(text) = t.select_end() {
+                        copy_primary(text.clone());
+                        if self.settings.copy_on_select {
+                            copy_text(text);
+                        }
                     }
                 }
             }
             if resp.middle_clicked() && !grabbed {
-                if let Some(text) = paste_text() {
+                if let Some(text) = paste_primary() {
                     t.paste(&text);
                 }
             }
@@ -4572,8 +4602,28 @@ fn copy_text(text: String) {
     with_clipboard(|c| c.set_text(text).ok());
 }
 
+/// The primary selection (what middle click pastes on Linux), where Ghostty puts selections.
+fn copy_primary(text: String) {
+    use arboard::{LinuxClipboardKind, SetExtLinux};
+    with_clipboard(|c| c.set().clipboard(LinuxClipboardKind::Primary).text(text).ok());
+}
+
+/// What middle click pastes: the primary selection, else the clipboard.
+fn paste_primary() -> Option<String> {
+    use arboard::{GetExtLinux, LinuxClipboardKind};
+    with_clipboard(|c| c.get().clipboard(LinuxClipboardKind::Primary).text().ok()).filter(|t| !t.is_empty()).or_else(paste_text)
+}
+
 fn paste_text() -> Option<String> {
     with_clipboard(|c| c.get_text().ok())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "needs a desktop session"]
+fn primary_selection_round_trips() {
+    copy_primary("kinglet primary test".into());
+    assert_eq!(paste_primary().as_deref(), Some("kinglet primary test"));
 }
 
 #[cfg(test)]
