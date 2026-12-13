@@ -1061,7 +1061,7 @@ impl Term {
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        let opts = ghostty_vt::selection::FormatOptions::new().with_trim(true);
+        let opts = ghostty_vt::selection::FormatOptions::new().with_trim(true).with_unwrap(true);
         let bytes = self.vt.format_selection_alloc(opts).ok()??;
         let s = String::from_utf8_lossy(&bytes).into_owned();
         (!s.is_empty()).then_some(s)
@@ -1694,6 +1694,25 @@ mod activity_and_image_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(t.clipboard.as_deref(), Some("hello kinglet"));
+    }
+
+    #[test]
+    fn wrapped_lines_copy_as_one() {
+        let theme = crate::theme::all().remove(0);
+        let mut t = Term::spawn(Spawn { id: 1, cwd: "/", rows: 5, cols: 10, command: Some("sleep 2"), ssh: None, hold: false, snapshot: None, resume: None, theme: &theme, ctx: egui::Context::default() }).unwrap();
+        let mut vt = Terminal::new(TerminalOptions { cols: 10, rows: 5, max_scrollback: 1000 }).unwrap();
+        // 25 characters on a 10-column screen: one line, shown on three rows.
+        vt.vt_write(b"abcdefghijklmnopqrstuvwxy\r\nnext");
+        t.vt = vt;
+        t.size = (5, 10);
+        t.select_begin(3, 1, 0.5, 3, false);
+        assert_eq!(t.select_end().as_deref(), Some("abcdefghijklmnopqrstuvwxy"), "triple click: the whole line, as one");
+        t.select_begin(2, 0, 0.2, 1, false);
+        t.drag_to(4, 2, 0.7, false);
+        assert_eq!(t.select_end().as_deref(), Some("cdefghijklmnopqrstuvwxy"), "a drag across the wrap: no line break");
+        t.select_begin(3, 1, 0.5, 3, false);
+        t.drag_to(1, 3, 0.5, false);
+        assert_eq!(t.select_end().as_deref(), Some("abcdefghijklmnopqrstuvwxy\nnext"), "real line breaks stay");
     }
 
     #[test]
