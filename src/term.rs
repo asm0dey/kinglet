@@ -146,6 +146,8 @@ fn percent_decode(s: &str) -> String {
 /// One cell, ready to paint.
 pub struct CellView {
     pub text: String,
+    /// Takes two cells (Japanese, Chinese, Korean, emoji); the next one is empty.
+    pub wide: bool,
     pub fg: RgbColor,
     pub bg: Option<RgbColor>,
     pub bold: bool,
@@ -1127,7 +1129,8 @@ impl Term {
             if c.visible {
                 if let Some(v) = c.viewport {
                     let block = matches!(c.visual_style, ghostty_vt::render::CursorVisualStyle::Block);
-                    out.cursor = Some((v.x, v.y, block));
+                    // On the second half of a wide character, the cursor covers all of it.
+                    out.cursor = Some((v.x - u16::from(v.at_wide_tail && v.x > 0), v.y, block));
                 }
             }
         }
@@ -1161,6 +1164,7 @@ impl Term {
                         }
                         line.push(CellView {
                             text,
+                            wide: c.raw_cell().and_then(|r| r.wide()).is_ok_and(|w| w == ghostty_vt::screen::CellWide::Wide),
                             fg,
                             bg,
                             bold: st.bold,
@@ -1716,6 +1720,19 @@ mod activity_and_image_tests {
             assert_eq!(cell.bg.map(c32), Some(theme.sel_bg));
         }
         assert_ne!(f.rows[0][16].bg.map(c32), Some(theme.sel_bg), "unselected cells keep theirs");
+    }
+
+    #[test]
+    fn wide_characters_take_two_cells() {
+        let theme = crate::theme::all().remove(0);
+        let mut t = Term::spawn(Spawn { id: 1, cwd: "/", rows: 5, cols: 20, command: Some("sleep 2"), ssh: None, hold: false, snapshot: None, resume: None, theme: &theme, ctx: egui::Context::default() }).unwrap();
+        t.vt.vt_write("日本a\x1b[1;4H".as_bytes()); // the cursor ends on the second half of 本
+        let f = t.frame(|_| false);
+        let cells: Vec<(&str, bool)> = f.rows[0][..5].iter().map(|c| (c.text.as_str(), c.wide)).collect();
+        assert_eq!(cells, [("日", true), ("", false), ("本", true), ("", false), ("a", false)]);
+        assert_eq!(f.cursor.map(|c| c.0), Some(2), "the cursor covers the whole character");
+        t.select_begin(0, 0, 0.5, 3, false);
+        assert_eq!(t.select_end().as_deref(), Some("日本a"), "copied without gaps");
     }
 
     #[test]
