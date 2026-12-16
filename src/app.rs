@@ -710,6 +710,61 @@ fn install_fonts(ctx: &egui::Context, family: &str) {
     ctx.set_fonts(fonts);
 }
 
+/// Finds an installed font for a character the fonts above lack (Japanese, Chinese, Korean,
+/// Thai, Arabic, emoji...). egui asks once per character, and the font found then serves the
+/// rest of its script too.
+fn fallback_font(req: &egui::epaint::text::FallbackRequest<'_>) -> Option<egui::epaint::text::FontInsert> {
+    let c = req.cluster.chars().next()?;
+    let generic = match req.family {
+        _ if c as u32 >= 0x1F000 && (c as u32) < 0x20000 => "emoji",
+        egui::FontFamily::Monospace => "monospace",
+        _ => "sans-serif",
+    };
+    let out = std::process::Command::new("fc-match").args(["-f", "%{file}\t%{index}\t%{charset}", &format!("{generic}:charset={:x}", c as u32)]).output().ok()?;
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut parts = out.splitn(3, '\t');
+    let (file, index, charset) = (parts.next()?, parts.next()?.parse::<u32>().ok()? & 0xffff, parts.next()?);
+    // fc-match always names some font, even when none has the character.
+    if !in_charset(charset, c) {
+        return None;
+    }
+    let mut bytes = std::fs::read(file).ok()?;
+    hide_mono_bitmaps(&mut bytes);
+    let mut data = egui::FontData::from_owned(bytes);
+    data.index = index;
+    Some(egui::epaint::text::FontInsert {
+        name: format!("{file}:{index}"),
+        data,
+        families: vec![egui::epaint::text::InsertFontFamily { family: req.family.clone(), priority: egui::epaint::text::FontPriority::Lowest }],
+    })
+}
+
+/// Whether fontconfig's charset ("20-7e a0 3041-3096", in hex) has `c`.
+fn in_charset(charset: &str, c: char) -> bool {
+    let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+    charset.split_whitespace().any(|r| {
+        let (a, b) = r.split_once('-').unwrap_or((r, r));
+        matches!((hex(a), hex(b)), (Some(a), Some(b)) if (a..=b).contains(&(c as u32)))
+    })
+}
+
+/// Older CJK fonts carry one-colour bitmaps (an EBDT table), which egui draws in white whatever
+/// the text colour. Renaming the table makes it use the font's outlines, which take the colour.
+fn hide_mono_bitmaps(font: &mut [u8]) {
+    let u32_at = |f: &[u8], o: usize| f.get(o..o + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize);
+    // A collection (.ttc) holds several fonts, each with its own table list.
+    let starts: Vec<usize> = if font.starts_with(b"ttcf") { (0..u32_at(font, 8).unwrap_or(0).min(256)).filter_map(|i| u32_at(font, 12 + 4 * i)).collect() } else { vec![0] };
+    for start in starts {
+        let tables = font.get(start + 4..start + 6).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]) as usize);
+        for i in 0..tables {
+            let at = start + 12 + 16 * i;
+            if font.get(at..at + 4) == Some(b"EBDT") {
+                font[at + 3] = b'S'; // keeps the list sorted, which lookups rely on
+            }
+        }
+    }
+}
+
 fn chevron(p: &egui::Painter, c: Pos2, open: bool, col: Color32) {
     let pts = if open {
         vec![c + vec2(-3.5, -2.0), c + vec2(3.5, -2.0), c + vec2(0.0, 2.5)]
@@ -881,6 +936,7 @@ impl RexApp {
             }
         }
         app.keymap = build_keymap(&app.settings.shortcuts);
+        ctx.add_font_provider(Arc::new(fallback_font));
         install_fonts(ctx, &app.settings.font_family);
         term::install_png_decoder();
         app
@@ -3714,13 +3770,15 @@ impl RexApp {
                     }
                     if c.underline || c.strike {
                         let yy = if c.strike { top + ch * 0.55 } else { top + ch - 1.5 };
-                        p.line_segment([pos2(pos.x, yy), pos2(pos.x + run_trim.chars().count() as f32 * cw, yy)], Stroke::new(1.0, col));
+                        let cells = if c.text.is_ascii() { run_trim.len() } else { 1 + c.wide as usize };
+                        p.line_segment([pos2(pos.x, yy), pos2(pos.x + cells as f32 * cw, yy)], Stroke::new(1.0, col));
                     }
                 }
             }
             draw_images(true);
             if let Some((cx, cy, block)) = fv.cursor {
-                let cr = Rect::from_min_size(pos2(inner.left() + cx as f32 * cw, inner.top() + cy as f32 * ch), vec2(cw, ch));
+                let wide = fv.rows.get(cy as usize).and_then(|r| r.get(cx as usize)).is_some_and(|c| c.wide);
+                let cr = Rect::from_min_size(pos2(inner.left() + cx as f32 * cw, inner.top() + cy as f32 * ch), vec2(if wide { 2.0 * cw } else { cw }, ch));
                 let ccol = fv.cursor_color.map(c32).unwrap_or(th.cursor);
                 if focused && ctx.input(|i| i.focused) || self.shot.is_some() && focused {
                     if block {
@@ -4900,4 +4958,40 @@ fn changed_shortcuts_replace_the_defaults() {
     assert!(!km.iter().any(|(c, a)| *c == split && *a == "pane.split.right"), "the old keys are gone");
     assert!(!km.iter().any(|(_, a)| *a == "client.palette.toggle"), "a removed shortcut is gone");
     assert_eq!(shortcut_of(&changed, "pane.split.right").as_deref(), Some("ctrl+alt+r"));
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn charsets_are_read() {
+        let set = "20-7e a0 3041-3096 1f600";
+        assert!(['a', '\u{a0}', 'あ', '😀'].iter().all(|c| in_charset(set, *c)));
+        assert!(!in_charset(set, '日') && !in_charset("", 'a'));
+    }
+
+    #[test]
+    fn mono_bitmaps_are_hidden_in_every_font_of_a_collection() {
+        let table = |tag: &[u8; 4]| [&tag[..], &[0; 12]].concat();
+        let font = [&[0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0][..], &table(b"EBDT"), &table(b"glyf")].concat();
+        let mut one = font.clone();
+        hide_mono_bitmaps(&mut one);
+        assert_eq!((&one[12..16], &one[28..32]), (&b"EBDS"[..], &b"glyf"[..]));
+        let second = 20 + font.len();
+        let mut ttc = [&b"ttcf"[..], &[0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 20, 0, 0, 0, second as u8], &font, &font].concat();
+        hide_mono_bitmaps(&mut ttc);
+        assert!(!ttc.windows(4).any(|w| w == b"EBDT"));
+        hide_mono_bitmaps(&mut b"ttcf\0\x01\0\0\xff\xff\xff\xff\xff\xff\xff\xf0".to_vec()); // damaged: no panic
+    }
+
+    /// `cargo test system_fonts -- --ignored` (needs fonts for these scripts).
+    #[test]
+    #[ignore = "depends on the fonts installed"]
+    fn system_fonts_cover_other_scripts() {
+        for c in ["日", "あ", "中", "한", "ส", "ש", "ع", "ह", "😀"] {
+            let req = egui::epaint::text::FallbackRequest { cluster: c, family: &egui::FontFamily::Monospace };
+            assert!(fallback_font(&req).is_some(), "{c}");
+        }
+    }
 }
